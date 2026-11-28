@@ -47,6 +47,18 @@ from pathlib import Path
 WALLET_DIR = Path(os.environ.get("MAESTRO_WALLET_DIR",
                                  str(Path.home() / ".nym_wallets"))).expanduser()
 WALLET_LIST = WALLET_DIR / "wallet_list.txt"
+
+
+def display_path(p) -> str:
+    """Path as shown in the UI / API: the home directory is abbreviated to `~`,
+    so the local account name never reaches the dashboard (screenshots, shares)."""
+    p = Path(p)
+    try:
+        rel = p.relative_to(Path.home())
+    except ValueError:
+        return str(p)
+    return "~" if str(rel) == "." else "~/" + rel.as_posix()
+
 NYM_CLI = os.environ.get("MAESTRO_NYM_CLI", "nym-cli")
 
 # CoinTracking rewards export: one CSV per withdrawal run, named
@@ -475,7 +487,7 @@ def write_withdrawal_csv(results: list[dict], when: datetime.datetime | None = N
         os.chmod(path, 0o600)
     except OSError:
         pass
-    return {"filename": path.name, "path": str(path), "count": len(rows),
+    return {"filename": path.name, "path": display_path(path), "count": len(rows),
             "total_nym": format(total, "f")}
 
 
@@ -530,7 +542,7 @@ def rewards_summary() -> dict:
             pass
         entries += fdesc["count"]
     return {"total_nym": format(total, "f"), "entries": entries,
-            "file_count": len(files), "dir": str(REWARDS_DIR)}
+            "file_count": len(files), "dir": display_path(REWARDS_DIR)}
 
 
 # ---- high-level, request-facing orchestration ------------------------------

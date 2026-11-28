@@ -1932,7 +1932,7 @@ async def _backup_node(app_, node):
                 with contextlib.suppress(Exception):
                     dest.unlink()
             else:
-                res["saved_path"] = str(dest)
+                res["saved_path"] = wallet.display_path(dest)
                 res["local_size"] = dest.stat().st_size
                 with contextlib.suppress(Exception):
                     await agent_exec(app_, node, "backup_cleanup",
@@ -2954,7 +2954,7 @@ def wallet_list():
     return {
         "wallets": wallet.list_wallets(),
         "nym_cli": wallet.have_nym_cli(),
-        "wallet_dir": str(wallet.WALLET_DIR),
+        "wallet_dir": wallet.display_path(wallet.WALLET_DIR),
     }
 
 
@@ -3208,17 +3208,9 @@ def agent_local():
 def ssh_key(request: Request):
     _require_pki(request)
     key_path, pub = ensure_ssh_key()
-    home = Path.home()
-    try:
-        display_path = "~/" + str(Path(key_path).relative_to(home))
-    except ValueError:
-        display_path = key_path
-    try:
-        known_hosts_disp = "~/" + str((SSH_DIR / "known_hosts").relative_to(home))
-    except ValueError:
-        known_hosts_disp = str(SSH_DIR / "known_hosts")
-    return {"private_key_path": display_path, "public_key": pub, "ssh_user": SSH_USER,
-            "known_hosts": known_hosts_disp}
+    return {"private_key_path": wallet.display_path(key_path), "public_key": pub,
+            "ssh_user": SSH_USER,
+            "known_hosts": wallet.display_path(SSH_DIR / "known_hosts")}
 
 
 @app.post("/api/ssh/install")
