@@ -446,7 +446,7 @@ check("status poll path never touches the network",
       "urlopen" not in inspect.getsource(agent._extra_blocks_state)
       and "urlopen" not in inspect.getsource(agent._eb_verify)
       and "urlopen" not in inspect.getsource(agent._eb_scan))
-check("AGENT_VERSION 0.12.9", agent.AGENT_VERSION == "0.12.9")
+check("AGENT_VERSION 0.12.15", agent.AGENT_VERSION == "0.12.15")
 
 # 15. act_upgrade hardening (A3): https required, sha256 mandatory, NTM path confined
 _up = agent.EXEC_ACTIONS["upgrade"]

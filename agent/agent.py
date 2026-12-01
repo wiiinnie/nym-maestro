@@ -10,7 +10,7 @@ pip installs. Exposes a mutually-authenticated HTTPS API:
 Config comes from the environment (set by the systemd unit / agent.env):
 
     MAESTRO_AGENT_HOST      bind address           (default 0.0.0.0)
-    MAESTRO_AGENT_PORT      listen port            (default 8443)
+    MAESTRO_AGENT_PORT      listen port            (fallback 8443; enrollment sets 8484)
     MAESTRO_AGENT_CERTDIR   cert directory         (default /etc/nym-maestro-agent)
                             expects server.crt, server.key, ca.crt
     MAESTRO_NYM_PORT        nym-node HTTP API port (default 8080)
@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.12.9"
+AGENT_VERSION = "0.12.15"
 
 try:
     with open(os.path.abspath(__file__), "rb") as _sf:
@@ -50,6 +50,10 @@ except Exception:
     AGENT_SHA = None
 
 HOST = os.environ.get("MAESTRO_AGENT_HOST", "0.0.0.0")
+# Fallback stays 8443 on purpose: every enrolled node sets the port explicitly in
+# agent.env (new enrollments: 8484). Flipping the fallback here would silently move
+# a node whose agent.env lacks the line on its next "Update agent" — without the
+# firewall being opened first. Ports move via agent_port_prepare/commit only.
 PORT = int(os.environ.get("MAESTRO_AGENT_PORT", "8443"))
 CERTDIR = os.environ.get("MAESTRO_AGENT_CERTDIR", "/etc/nym-maestro-agent")
 # The agent accepts only the orchestrator's client cert. All node certs are signed
@@ -682,6 +686,8 @@ def build_status():
     return {
         "agent_version": AGENT_VERSION,
         "agent_sha": AGENT_SHA,
+        "listen_port": PORT,
+        "trial_port": _PM["port"],
         "service_name": svc,
         "service_active": active,
         "fail2ban_banned": fail2ban_banned(),
@@ -4192,6 +4198,1086 @@ def act_distro_status(params):
     return out
 
 
+# --- agent port migration -------------------------------------------------
+# Moving the agent's own listen port is the one change that can lock the
+# orchestrator out of a node for good, so it never happens in one blind step:
+#
+#   prepare  open the new port in the node firewall (mirroring the rules that
+#            exist for the current port) and start a SECOND, in-process mTLS
+#            listener on it. Nothing persistent about the agent changes: a
+#            restart at this point simply comes back on the old port.
+#   commit   only accepted when it arrives ON the new port — that request is
+#            the proof that the orchestrator can reach it through every
+#            firewall in between. Rewrites MAESTRO_AGENT_PORT in agent.env and
+#            restarts the agent, which then listens on the new port only.
+#   abort    stops the trial listener; the agent stays where it was.
+#
+# The firewall rule for the OLD port is deliberately left alone: maestro did not
+# create it and cannot know what else relies on it.
+AGENT_ENV_FILE = os.environ.get("MAESTRO_AGENT_ENV_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "agent.env")
+# MAESTRO_AGENT_FIREWALL=0: never touch the node firewall (managed elsewhere / tests)
+PM_FIREWALL = os.environ.get("MAESTRO_AGENT_FIREWALL", "1") != "0"
+PM_TRIAL_TTL = 900          # seconds an uncommitted trial listener may stay up
+PM_RULES_FILES = (("iptables", "/etc/iptables/rules.v4"),
+                  ("ip6tables", "/etc/iptables/rules.v6"))
+_PM = {"lock": threading.Lock(), "httpd": None, "port": None, "timer": None}
+
+
+def _pm_port(v):
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v if 1024 <= v <= 65535 else None
+
+
+def _pm_dport_re(port):
+    return re.compile(r"(?<=--dport )%d(?![\d:])" % port)
+
+
+def _pm_clone_rule(line, old, new):
+    """`-A INPUT … --dport <old> … -j ACCEPT` -> the same rule for <new>.
+
+    None for anything else. Cloning (rather than adding a bare ACCEPT) keeps a
+    source restriction such as `-s <orchestrator ip>` intact on the new port."""
+    line = line.strip()
+    if not line.startswith("-A INPUT ") or not line.endswith("-j ACCEPT"):
+        return None
+    pat = _pm_dport_re(old)
+    if not pat.search(line):
+        return None
+    return pat.sub(str(new), line)
+
+
+def _pm_fw_live(tool, old, new, allow_generic):
+    """Mirror the old port's INPUT ACCEPT rules for the new port, live.
+
+    Returns (rules_added_or_present, generic_used, error)."""
+    rc, out, _ = _run([tool, "-S", "INPUT"], timeout=15)
+    if rc != 0:
+        return [], False, f"{tool} -S INPUT failed"
+    appended = [l.strip() for l in out.splitlines() if l.startswith("-A INPUT")]
+    policy_accept = any(l.strip() == "-P INPUT ACCEPT" for l in out.splitlines())
+    todo = []                      # (position to insert at, rule line)
+    for idx, line in enumerate(appended):
+        clone = _pm_clone_rule(line, old, new)
+        if clone:
+            todo.append((idx + 1, clone))
+    generic = False
+    if not todo:
+        if not allow_generic or (policy_accept and not appended):
+            return [], False, None          # nothing filters INPUT here
+        todo.append((1, f"-A INPUT -p tcp -m tcp --dport {new} -j ACCEPT"))
+        generic = True
+    done = []
+    # highest position first, so earlier inserts don't shift the later ones
+    for pos, rule in sorted(todo, reverse=True):
+        try:
+            spec = shlex.split(rule)[2:]
+        except ValueError:
+            return done, generic, f"unparseable rule: {rule}"
+        rc, _, _ = _run([tool, "-C", "INPUT"] + spec, timeout=15)
+        if rc != 0:
+            rc, _, err = _run([tool, "-I", "INPUT", str(pos)] + spec, timeout=15)
+            if rc != 0:
+                return done, generic, f"{tool} -I failed: {(err or '').strip()[:200]}"
+        if rule not in done:
+            done.append(rule)
+    return done, generic, None
+
+
+def _pm_fw_persist(tool, path, old, new, live_rules):
+    """Make the boot rules file open <new> the way the live firewall does.
+
+    Rules for <old> found in the file are cloned next to the original; every
+    live rule for <new> that is then still missing goes to the top of INPUT.
+    The second half matters: a node whose <old> rule was only ever added live
+    (never saved) has nothing to clone, and would lose the agent port on reboot.
+
+    Never `netfilter-persistent save`: that would freeze every dynamic chain
+    (fail2ban, NYM-EXIT, …) into the boot rules. Returns (persisted, note)."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False, f"{path} not found — rule is live only"
+    try:
+        with open(path, "r") as f:
+            lines = f.read().split("\n")
+    except Exception as e:
+        return False, f"cannot read {path}: {e}"
+    start = end = None
+    for i, l in enumerate(lines):
+        if l.strip() == "*filter":
+            start = i
+        elif start is not None and l.strip() == "COMMIT":
+            end = i
+            break
+    if start is None or end is None:
+        return False, f"{path} has no *filter table"
+    section = lines[start + 1:end]
+    present = set(l.strip() for l in section)
+    out, changed, first_input = [], False, None
+    for l in section:
+        if first_input is None and l.startswith("-A INPUT"):
+            first_input = len(out)
+        clone = _pm_clone_rule(l, old, new) if old else None
+        if clone and clone not in present:
+            out.append(clone)
+            present.add(clone)
+            changed = True
+        out.append(l)
+    at = first_input if first_input is not None else len(out)
+    for rule in live_rules:
+        if rule not in present:
+            out.insert(at, rule)
+            at += 1
+            present.add(rule)
+            changed = True
+    if not changed:
+        has = any(_pm_dport_re(new).search(l) for l in out)
+        return has, (None if has else f"{path} has no rule for port {new} and none is live")
+    new_text = "\n".join(lines[:start + 1] + out + lines[end:])
+    tmp = None
+    try:
+        st = os.stat(path)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".maestro-rules-")
+        with os.fdopen(fd, "w") as f:
+            f.write(new_text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, st.st_mode & 0o777)
+        restore = shutil.which(tool + "-restore")
+        if not restore:
+            raise RuntimeError(f"{tool}-restore not found, cannot validate")
+        with open(tmp, "rb") as f:
+            p = subprocess.run([restore, "--test"], stdin=f, capture_output=True, timeout=20)
+        if p.returncode != 0:
+            raise RuntimeError("edited rules failed %s-restore --test: %s" % (
+                tool, p.stderr.decode("utf-8", "replace").strip()[:200]))
+        backup = f"{path}.bak-maestro-port-{new}"
+        if not os.path.lexists(backup):
+            _landing_copy_nofollow(path, backup)
+        os.replace(tmp, path)
+        tmp = None
+        return True, None
+    except Exception as e:
+        return False, f"{path} not updated: {e}"
+    finally:
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+
+def _pm_fw_ufw(old, new):
+    """ufw active -> re-issue every `ufw allow` that names the old port for the new."""
+    if not shutil.which("ufw"):
+        return None
+    rc, out, _ = _run(["ufw", "status"], timeout=20)
+    if rc != 0 or "Status: active" not in out:
+        return None
+    pat = re.compile(r"(?<![\w.:])%d(?![\w.:])" % old)
+    cmds = []
+    rc, added, _ = _run(["ufw", "show", "added"], timeout=20)
+    if rc == 0:
+        for line in added.splitlines():
+            line = line.strip()
+            if line.startswith("ufw allow ") and pat.search(line):
+                try:
+                    cmds.append(shlex.split(pat.sub(str(new), line)))
+                except ValueError:
+                    pass
+    if not cmds:
+        cmds = [["ufw", "allow", f"{new}/tcp"]]
+    res = {"backend": "ufw", "rules": [], "persisted": True, "warnings": []}
+    for cmd in cmds:
+        rc, o, e = _run(cmd, timeout=30)
+        if rc == 0:
+            res["rules"].append(" ".join(cmd))
+        else:
+            res["warnings"].append("%s failed: %s" % (" ".join(cmd), (e or o or "").strip()[:200]))
+    return res
+
+
+def _pm_firewall(old, new):
+    """Open <new> the way <old> is open. Best effort and fully reported — whether
+    the port is really reachable is decided by the orchestrator's probe, not here."""
+    try:
+        res = _pm_fw_ufw(old, new)
+        if res is not None:
+            return res
+        res = {"backend": "none", "rules": [], "persisted": None, "warnings": []}
+        for tool, path in PM_RULES_FILES:
+            if not shutil.which(tool):
+                continue
+            rules, generic, err = _pm_fw_live(tool, old, new, allow_generic=(tool == "iptables"))
+            if err:
+                res["warnings"].append(err)
+            if not rules:
+                continue
+            res["backend"] = "iptables"
+            res["rules"].extend(f"{tool} {r}" for r in rules)
+            persisted, note = _pm_fw_persist(tool, path, old, new, rules)
+            if res["persisted"] is not False:
+                res["persisted"] = persisted
+            if not persisted:
+                res["warnings"].append(
+                    (note or f"{path} not updated") +
+                    f" — the port {new} rule will not survive a reboot unless whatever "
+                    f"restores this node's firewall also opens {new}")
+        return res
+    except Exception as e:
+        return {"backend": "error", "rules": [], "persisted": None,
+                "warnings": [f"firewall step failed: {e}"]}
+
+
+def act_agent_port_persist(params):
+    """Make sure the firewall opening for the CURRENT listen port survives a reboot:
+    copy the live INPUT ACCEPT rules for it into the boot rules file. Changes no
+    live rule and nothing about the agent — safe to run any time."""
+    res = {"backend": "none", "rules": [], "persisted": None, "warnings": []}
+    try:
+        if not PM_FIREWALL:
+            res["backend"] = "skipped"
+        elif shutil.which("ufw") and "Status: active" in _run(["ufw", "status"], timeout=20)[1]:
+            res.update(backend="ufw", persisted=True)     # ufw rules are persistent by design
+        else:
+            pat = _pm_dport_re(PORT)
+            for tool, path in PM_RULES_FILES:
+                if not shutil.which(tool):
+                    continue
+                rc, out, _ = _run([tool, "-S", "INPUT"], timeout=15)
+                if rc != 0:
+                    res["warnings"].append(f"{tool} -S INPUT failed")
+                    continue
+                rules = []
+                for l in out.splitlines():
+                    l = l.strip()
+                    if (l.startswith("-A INPUT ") and l.endswith("-j ACCEPT")
+                            and pat.search(l) and l not in rules):
+                        rules.append(l)
+                if not rules:
+                    continue
+                res["backend"] = "iptables"
+                res["rules"].extend(f"{tool} {r}" for r in rules)
+                persisted, note = _pm_fw_persist(tool, path, None, PORT, rules)
+                if res["persisted"] is not False:
+                    res["persisted"] = persisted
+                if not persisted:
+                    res["warnings"].append(
+                        (note or f"{path} not updated") +
+                        f" — the port {PORT} rule will not survive a reboot unless whatever "
+                        f"restores this node's firewall also opens {PORT}")
+    except Exception as e:
+        res["warnings"].append(f"firewall step failed: {e}")
+    return {"ok": True, "kind": "agent_port", "listen_port": PORT, "firewall": res}
+
+
+def _pm_stop_trial_locked():
+    httpd, timer = _PM["httpd"], _PM["timer"]
+    _PM["httpd"] = _PM["port"] = _PM["timer"] = None
+    if timer is not None:
+        timer.cancel()
+    if httpd is not None:
+        try:
+            httpd.shutdown()
+            httpd.server_close()
+        except Exception:
+            pass
+        return True
+    return False
+
+
+def _pm_expire(httpd):
+    with _PM["lock"]:
+        if _PM["httpd"] is httpd:
+            _pm_stop_trial_locked()
+
+
+def act_agent_port_prepare(params):
+    new = _pm_port(params.get("port"))
+    if new is None:
+        return {"ok": False, "kind": "agent_port", "error": "port must be an integer 1024..65535"}
+    if new == PORT:
+        return {"ok": True, "kind": "agent_port", "already": True, "listen_port": PORT}
+    if new == NYM_PORT:
+        return {"ok": False, "kind": "agent_port",
+                "error": f"port {new} is the nym-node HTTP API port"}
+    with _PM["lock"]:
+        if _PM["httpd"] is not None and _PM["port"] != new:
+            _pm_stop_trial_locked()
+        fw = (_pm_firewall(PORT, new) if params.get("firewall", True) and PM_FIREWALL
+              else {"backend": "skipped", "rules": [], "persisted": None, "warnings": []})
+        if _PM["httpd"] is None:
+            try:
+                httpd = Server((HOST, new), Handler, make_ssl_context())
+            except Exception as e:
+                return {"ok": False, "kind": "agent_port", "firewall": fw,
+                        "error": f"cannot listen on port {new}: {e}"}
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            timer = threading.Timer(PM_TRIAL_TTL, _pm_expire, args=(httpd,))
+            timer.daemon = True
+            timer.start()
+            _PM["httpd"], _PM["port"], _PM["timer"] = httpd, new, timer
+    return {"ok": True, "kind": "agent_port", "listen_port": PORT, "trial_port": new,
+            "firewall": fw}
+
+
+def _pm_write_env(path, new):
+    """Set MAESTRO_AGENT_PORT in the unit's EnvironmentFile; returns the backup path."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise RuntimeError(f"{path} not found — the agent's port is not configured there")
+    rc, out, _ = _run(["systemctl", "show", "nym-maestro-agent", "-p", "EnvironmentFiles"])
+    loaded = out.strip().partition("=")[2].strip() if rc == 0 else ""
+    if loaded and path not in loaded:
+        raise RuntimeError(f"the agent unit does not load {path} (it loads: {loaded})")
+    with open(path, "r") as f:
+        lines = f.read().split("\n")
+    pat = re.compile(r"^\s*MAESTRO_AGENT_PORT\s*=")
+    out_lines, hit = [], False
+    for l in lines:
+        if pat.match(l):
+            if not hit:
+                out_lines.append(f"MAESTRO_AGENT_PORT={new}")
+            hit = True
+        else:
+            out_lines.append(l)
+    if not hit:
+        while out_lines and out_lines[-1] == "":
+            out_lines.pop()
+        out_lines += [f"MAESTRO_AGENT_PORT={new}", ""]
+    backup = f"{path}.bak-port-{PORT}"
+    st = os.stat(path)
+    if not os.path.lexists(backup):
+        _landing_copy_nofollow(path, backup)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".agent-env-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(out_lines))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return backup
+
+
+def act_agent_port_commit(params):
+    new = _pm_port(params.get("port"))
+    if new is None:
+        return {"ok": False, "kind": "agent_port", "error": "port must be an integer 1024..65535"}
+    if new == PORT:
+        return {"ok": True, "kind": "agent_port", "already": True, "listen_port": PORT}
+    with _PM["lock"]:
+        if _PM["httpd"] is None or _PM["port"] != new:
+            return {"ok": False, "kind": "agent_port",
+                    "error": f"port {new} is not prepared — run prepare first"}
+        if params.get("_via_port") != new:
+            return {"ok": False, "kind": "agent_port",
+                    "error": f"commit must arrive on port {new}: that request is the proof "
+                             f"the orchestrator can reach it"}
+        try:
+            backup = _pm_write_env(AGENT_ENV_FILE, new)
+        except Exception as e:
+            return {"ok": False, "kind": "agent_port", "error": f"agent.env not changed: {e}"}
+    restart = _schedule_self_restart() if params.get("restart", True) else False
+    return {"ok": True, "kind": "agent_port", "old_port": PORT, "port": new,
+            "env_file": AGENT_ENV_FILE, "backup": backup, "restart_scheduled": restart}
+
+
+def act_agent_port_abort(params):
+    with _PM["lock"]:
+        port = _PM["port"]
+        stopped = _pm_stop_trial_locked()
+    return {"ok": True, "kind": "agent_port", "listen_port": PORT,
+            "stopped": stopped, "trial_port": port}
+
+
+# --- nym-bridge upgrade (nginx HTTPS -> 8443, bridge 0.4.x, NTM host firewall) ----
+# Nym's "Bridges Upgrade & Implementation Guide", run headless per node:
+#   nginx   setup-nginx-proxy-wss.sh with HTTPS_PORT (frees 443 for the bridge)
+#   bridge  quic_bridge_deployment.sh (binary + TLS/443, SSH/2222 transports)
+#   ntm     network-tunnel-manager.sh configure_network_firewall
+# The three upstream scripts are NOT fetched here: the orchestrator ships the exact
+# reviewed copies over mTLS with their sha256, so every node runs the same bytes.
+# Like the distro upgrade this runs as a detached transient unit with a JSON state
+# file + log — NTM rewrites the host firewall mid-run, so the connection that
+# started the job must not be what keeps it alive.
+#
+# Two things the upstream scripts would break on a maestro node, handled here:
+#   * the nginx script overwrites /var/www/<host>/index.html with Nym's stock page.
+#     It prefers ./landing-page.html when present, so the runner hands it the page
+#     that is live right now (and restores it byte-for-byte if anything differs).
+#   * NTM ends with `-P INPUT DROP` and only allows its own port list — which has
+#     8443 but not the agent's port. The runner guarantees an ACCEPT rule for the
+#     agent port before NTM runs and re-checks it afterwards.
+BRIDGE_DIR = os.path.join(CERTDIR, "bridge")
+BRIDGE_STATE = os.path.join(BRIDGE_DIR, "state.json")
+BRIDGE_LOG = os.path.join(BRIDGE_DIR, "upgrade.log")
+BRIDGE_RUNNER = os.path.join(BRIDGE_DIR, "runner.py")
+BRIDGE_UNIT = "maestro-bridge-upgrade"
+BRIDGE_STEPS = ("nginx", "bridge", "ntm")
+BRIDGE_SCRIPTS = {"nginx": "setup-nginx-proxy-wss.sh",
+                  "bridge": "quic_bridge_deployment.sh",
+                  "ntm": "network-tunnel-manager.sh"}
+BRIDGE_SCRIPT_MAX = 1 << 20
+_BRIDGE_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,}$")
+_BRIDGE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+BRIDGE_RUNNER_TEMPLATE = r'''#!/usr/bin/env python3
+"""Generated by nym-maestro-agent: nym-bridge upgrade, one shot.
+Progress protocol: JSON state file (atomic replace) + append-only log."""
+import base64, fcntl, hashlib, json, os, shutil, subprocess, sys, tarfile, time, traceback
+
+P = json.loads(base64.b64decode("@PARAMS@").decode("utf-8"))
+STATE, LOG, WORK = P["state_file"], P["log_file"], P["work_dir"]
+HOST, HTTPS_PORT, AGENT_PORT = P["hostname"], int(P["https_port"]), int(P["agent_port"])
+INDEX = os.path.join(P["webroot"], HOST, "index.html")
+NGINX_DIRS = ("/etc/nginx/sites-available", "/etc/nginx/sites-enabled")
+STAMP = time.strftime("%Y%m%d_%H%M%S")
+
+_state = {"version": 1, "started_at": int(time.time()), "phase": "starting",
+          "steps": [], "error": None, "finished_at": None, "hostname": HOST,
+          "https_port": HTTPS_PORT, "landing_sha_before": None, "backups": {},
+          "notes": [], "requested_steps": P["steps"]}
+
+
+def save(**kw):
+    _state.update(kw)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(_state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
+
+
+def log(msg):
+    with open(LOG, "a") as f:
+        f.write(time.strftime("[%H:%M:%S] ") + msg.rstrip() + "\n")
+
+
+def note(msg):
+    _state["notes"].append(msg)
+    log("NOTE: " + msg)
+    save()
+
+
+class StepFailed(Exception):
+    pass
+
+
+def sh(argv, timeout=30):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def run_logged(argv, env, cwd, timeout):
+    """Child writes straight into the log file (never a pipe: a dead reader must
+    not be able to block it). The state file is re-saved while we wait, so its
+    mtime is the runner's heartbeat."""
+    log("$ " + " ".join(argv))
+    with open(LOG, "ab") as lf:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=lf,
+                             stderr=subprocess.STDOUT, env=env, cwd=cwd)
+        t0 = time.time()
+        while True:
+            try:
+                rc = p.wait(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                save()
+                if time.time() - t0 > timeout:
+                    p.kill()
+                    log("TIMEOUT after %ds, killed" % timeout)
+                    return 124
+    log("-> exit %d" % rc)
+    return rc
+
+
+def listening(proc, port, proto="tcp"):
+    rc, out, _ = sh(["ss", "-H", "-lntup"], timeout=15)
+    for line in out.splitlines():
+        f = line.split()
+        if (len(f) >= 5 and f[0] == proto and f[4].rsplit(":", 1)[-1] == str(port)
+                and ('("%s"' % proc) in line):
+            return True
+    return False
+
+
+def wait_listening(proc, port, secs=30):
+    end = time.time() + secs
+    while time.time() < end:
+        if listening(proc, port):
+            return True
+        time.sleep(2)
+    return False
+
+
+def sha_file(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def dpkg_busy():
+    """Is another package operation holding the dpkg lock right now (typically
+    unattended-upgrades)? dpkg/apt take POSIX fcntl locks, so probe with lockf —
+    non-blocking, never truncating, released at once."""
+    for path in ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"):
+        try:
+            f = open(path, "ab")
+        except Exception:
+            continue
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(f, fcntl.LOCK_UN)
+        except OSError:
+            return True
+        finally:
+            f.close()
+    return False
+
+
+def wait_dpkg(secs=900):
+    """The upstream scripts call apt/dpkg without waiting for the lock and die
+    on a busy one. Wait it out instead of failing the node."""
+    t0, told = time.time(), False
+    while dpkg_busy():
+        if not told:
+            log("dpkg is locked by another process (unattended-upgrades?) — waiting")
+            told = True
+        if time.time() - t0 > secs:
+            raise StepFailed("dpkg has been locked by another process for %d min" % (secs // 60))
+        time.sleep(5)
+        save()
+    if told:
+        note("waited %ds for another package operation to release the dpkg lock"
+             % int(time.time() - t0))
+
+
+def log_since(offset):
+    try:
+        with open(LOG, "rb") as f:
+            f.seek(offset)
+            return f.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def base_env(**extra):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ENV_FILE", "HTTPS_PORT", "HOSTNAME", "EMAIL", "SSH_CONNECTION")}
+    env.update(HOME="/root", DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l",
+               PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env.update(extra)
+    return env
+
+
+def fresh_dir(name):
+    d = os.path.join(WORK, name)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d, mode=0o700)
+    return d
+
+
+def restore_nginx(tar_path):
+    """Put sites-available/-enabled back exactly as they were before the step."""
+    try:
+        for d in NGINX_DIRS:
+            if os.path.isdir(d):
+                os.rename(d, d + ".maestro-failed-" + STAMP)
+        with tarfile.open(tar_path) as t:
+            t.extractall("/")
+        rc, _, err = sh(["nginx", "-t"])
+        if rc == 0:
+            sh(["systemctl", "restart", "nginx"], timeout=60)
+            note("nginx config restored from " + tar_path)
+        else:
+            note("nginx config restored from %s but nginx -t fails: %s" % (tar_path, err.strip()[-200:]))
+    except Exception as e:
+        note("could NOT restore the nginx config from %s: %s" % (tar_path, e))
+
+
+def step_nginx():
+    if not shutil.which("nginx"):
+        raise StepFailed("nginx is not installed on this node")
+    cwd = fresh_dir("nginx-cwd")
+    before = None
+    if os.path.islink(INDEX):
+        raise StepFailed(INDEX + " is a symlink — refusing to touch the web root")
+    if os.path.isfile(INDEX):
+        before = sha_file(INDEX)
+        keep = os.path.join(WORK, "index.html.pre-" + STAMP)
+        shutil.copyfile(INDEX, keep)
+        # the upstream script installs ./landing-page.html instead of Nym's stock page
+        shutil.copyfile(INDEX, os.path.join(cwd, "landing-page.html"))
+        _state["backups"]["landing"] = keep
+        save(landing_sha_before=before)
+    tar_path = os.path.join(WORK, "nginx-" + STAMP + ".tar.gz")
+    with tarfile.open(tar_path, "w:gz") as t:
+        for d in NGINX_DIRS:
+            if os.path.isdir(d):
+                t.add(d)
+    _state["backups"]["nginx"] = tar_path
+    save()
+
+    wait_dpkg()
+    rc = run_logged(["bash", P["scripts"]["nginx"]],
+                    base_env(HOSTNAME=HOST, EMAIL=P["email"], HTTPS_PORT=str(HTTPS_PORT)),
+                    cwd, 900)
+    problem = None
+    if rc != 0:
+        problem = "setup-nginx-proxy-wss.sh exited with %d" % rc
+    elif sh(["nginx", "-t"])[0] != 0:
+        problem = "nginx -t fails after the nginx step"
+    elif not wait_listening("nginx", 80):
+        problem = "nginx is not listening on tcp/80 after the nginx step"
+    elif not wait_listening("nginx", HTTPS_PORT):
+        problem = ("nginx is not listening on tcp/%d — no certificate for %s? "
+                   "(the script only enables HTTPS once a cert exists)" % (HTTPS_PORT, HOST))
+
+    if before is not None:
+        now = sha_file(INDEX) if os.path.isfile(INDEX) and not os.path.islink(INDEX) else None
+        if now != before:
+            tmp = INDEX + ".maestro-tmp"
+            shutil.copyfile(_state["backups"]["landing"], tmp)
+            os.replace(tmp, INDEX)
+            note("landing page was changed by the nginx script — restored the previous page")
+    if problem:
+        restore_nginx(tar_path)
+        raise StepFailed(problem)
+
+
+def step_bridge():
+    env = base_env(NONINTERACTIVE="1", HTTPS_PORT=str(HTTPS_PORT))
+    if P.get("node_cfg"):
+        env["NODE_CFG"] = P["node_cfg"]
+    rc = 1
+    for attempt in (1, 2, 3):
+        wait_dpkg()
+        offset = os.path.getsize(LOG) if os.path.exists(LOG) else 0
+        rc = run_logged(["bash", P["scripts"]["bridge"]], env, fresh_dir("bridge-cwd"), 1200)
+        # the lock can be taken between our check and the script's dpkg -i; the
+        # script has rolled itself back by then, so running it again is safe
+        if rc == 0 or attempt == 3 or "lock was locked by" not in log_since(offset):
+            break
+        note("dpkg was locked while the bridge script ran — retrying (attempt %d)" % (attempt + 1))
+        time.sleep(10)
+    if rc != 0:
+        raise StepFailed("quic_bridge_deployment.sh exited with %d (it rolls back its own "
+                         "changes on failure — see the log)" % rc)
+    if sh(["systemctl", "is-active", "nym-bridge"])[1].strip() != "active":
+        raise StepFailed("nym-bridge.service is not active after the upgrade")
+
+
+def agent_rule_present():
+    rc, out, _ = sh(["iptables", "-S", "INPUT"])
+    if rc != 0:
+        return None
+    for l in out.splitlines():
+        f = l.split()
+        if (l.startswith("-A INPUT") and l.rstrip().endswith("-j ACCEPT")
+                and "--dport" in f and f[f.index("--dport") + 1] == str(AGENT_PORT)):
+            return True
+    return False
+
+
+def ensure_agent_rule(when):
+    present = agent_rule_present()
+    if present is None:
+        raise StepFailed("cannot read iptables INPUT — not running NTM blind")
+    if present:
+        return False
+    rc, _, err = sh(["iptables", "-I", "INPUT", "1", "-p", "tcp", "--dport", str(AGENT_PORT),
+                     "-j", "ACCEPT"])
+    if rc != 0:
+        raise StepFailed("could not add the ACCEPT rule for the agent port %d: %s"
+                         % (AGENT_PORT, err.strip()[-200:]))
+    note("added an INPUT ACCEPT rule for the maestro agent port %d (%s NTM)" % (AGENT_PORT, when))
+    return True
+
+
+def step_ntm():
+    # NTM finishes with `-P INPUT DROP`; the agent port is not in its list
+    ensure_agent_rule("before")
+    rc = run_logged(["bash", P["scripts"]["ntm"], "configure_network_firewall"],
+                    base_env(), fresh_dir("ntm-cwd"), 900)
+    if ensure_agent_rule("after"):
+        # NTM saved the rules before we re-added ours: save again the same way it does
+        for tool, path in (("iptables-save", "/etc/iptables/rules.v4"),):
+            rc2, out, _ = sh([tool])
+            if rc2 == 0 and out.strip():
+                with open(path + ".maestro-tmp", "w") as f:
+                    f.write(out)
+                os.replace(path + ".maestro-tmp", path)
+    if rc != 0:
+        raise StepFailed("network-tunnel-manager.sh configure_network_firewall exited with %d" % rc)
+
+
+STEPS = {"nginx": step_nginx, "bridge": step_bridge, "ntm": step_ntm}
+
+
+def main():
+    os.makedirs(WORK, exist_ok=True)
+    save()
+    log("bridge upgrade for %s (https port %d, steps: %s)" % (HOST, HTTPS_PORT, ", ".join(P["steps"])))
+    for name in P["steps"]:
+        rec = {"step": name, "status": "running", "started_at": int(time.time())}
+        _state["steps"].append(rec)
+        save(phase=name)
+        log("== step: " + name)
+        try:
+            STEPS[name]()
+        except StepFailed as e:
+            rec.update(status="failed", error=str(e), finished_at=int(time.time()))
+            log("FAILED: " + str(e))
+            save(phase="failed", error="%s: %s" % (name, e), finished_at=int(time.time()))
+            sys.exit(1)
+        rec.update(status="done", finished_at=int(time.time()))
+        save()
+    log("all steps done")
+    save(phase="done", finished_at=int(time.time()))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:
+        err = traceback.format_exc()
+        try:
+            log(err)
+            save(phase="failed", error=err.strip().splitlines()[-1][:500],
+                 finished_at=int(time.time()))
+        finally:
+            sys.exit(1)
+'''
+
+
+def render_bridge_runner(run_params):
+    blob = base64.b64encode(json.dumps(run_params).encode("utf-8")).decode("ascii")
+    return BRIDGE_RUNNER_TEMPLATE.replace("@PARAMS@", blob)
+
+
+def parse_ss_listeners(text):
+    """`ss -H -lntup` -> set of (proto, port, process). Process is "?" when ss
+    could not name it."""
+    out = set()
+    for line in (text or "").splitlines():
+        f = line.split()
+        if len(f) < 5 or f[0] not in ("tcp", "udp"):
+            continue
+        port = f[4].rsplit(":", 1)[-1]
+        if not port.isdigit():
+            continue
+        procs = set(re.findall(r'\("([^"]+)",pid=', line)) or {"?"}
+        for p in procs:
+            out.add((f[0], int(port), p))
+    return out
+
+
+def bridge_expectations(listeners, https_port=8443):
+    """The guide's 'Validate' step as checks. gate=False ones are reported but do
+    not fail a node (the guide itself says the bridge skips 2222 when taken)."""
+    def who(proto, port):
+        return sorted(p for (pr, po, p) in listeners if pr == proto and po == port)
+
+    checks = []
+
+    def want(proc, proto, port, gate=True, hint=""):
+        holders = who(proto, port)
+        ok = proc in holders
+        detail = "" if ok else ("held by " + ", ".join(holders) if holders else "nothing listening")
+        if not ok and hint:
+            detail += " — " + hint
+        checks.append({"name": f"{proc} on {proto}/{port}", "ok": ok, "gate": gate, "detail": detail})
+
+    want("nginx", "tcp", 80)
+    want("nginx", "tcp", https_port, hint="HTTPS vhost not enabled (certificate?)")
+    want("nginx", "tcp", 9001, hint="WSS vhost not enabled (certificate?)")
+    want("nym-bridge", "udp", 4443)
+    want("nym-bridge", "tcp", 4443)
+    want("nym-bridge", "tcp", 4422)
+    if https_port != 443:
+        want("nym-bridge", "tcp", 443, hint="the bridge only takes 443 when nginx has left it")
+    want("nym-bridge", "tcp", 2222, gate=False, hint="the bridge skips 2222 when another process holds it")
+    return checks
+
+
+def parse_nginx_listen(text):
+    """`nginx -T` -> [{"file", "port", "listen"}] for every listen directive, so a
+    port can be traced to the config file that claims it."""
+    out, cur = [], None
+    for line in (text or "").splitlines():
+        m = re.match(r"^# configuration file (\S+?):\s*$", line)
+        if m:
+            cur = m.group(1)
+            continue
+        # several directives may share a line (`server { listen 80; listen [::]:80; }`)
+        for m in re.finditer(r"(?:^|[{;\s])listen\s+([^;{}]+);", line.split("#", 1)[0]):
+            spec = m.group(1).strip()
+            addr = spec.split()[0]
+            if addr.startswith("unix:"):
+                continue
+            tail = addr.rsplit(":", 1)[-1]
+            port = int(tail) if tail.isdigit() else 80
+            out.append({"file": cur, "port": port, "listen": spec})
+    return out
+
+
+def nginx_foreign_listeners(listen, hostname, port=443):
+    """Files listening on <port> that setup-nginx-proxy-wss.sh will NOT replace.
+    Such a vhost keeps nginx on the port, so the bridge can never take it."""
+    managed = {"/etc/nginx/sites-enabled/" + n for n in
+               (hostname, hostname + "-ssl", "nym-wss-config", "wss-config-nym", "default")}
+    seen, out = set(), []
+    for l in listen:
+        if l["port"] == port and l["file"] not in managed and l["file"] not in seen:
+            seen.add(l["file"])
+            out.append(l["file"])
+    return out
+
+
+def _nginx_listen():
+    if not shutil.which("nginx"):
+        return None
+    rc, out, _ = _run(["nginx", "-T"], timeout=20)
+    return parse_nginx_listen(out) if rc == 0 else None
+
+
+def _bridge_read_state():
+    try:
+        with open(BRIDGE_STATE) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _bridge_running():
+    rc, out, _ = _run(["systemctl", "is-active", BRIDGE_UNIT], timeout=5)
+    if (out or "").strip() in ("active", "activating"):
+        return True
+    # systemctl can lie while dbus/systemd are busy; the runner re-saves its state
+    # every few seconds, so a fresh mtime is proof of life on its own
+    st = _bridge_read_state()
+    if st and not st.get("finished_at"):
+        try:
+            return time.time() - os.path.getmtime(BRIDGE_STATE) < 60
+        except Exception:
+            return False
+    return False
+
+
+def _bridge_checks(https_port, state=None, hostname=None):
+    rc, out, _ = _run(["ss", "-H", "-lntup"], timeout=15)
+    listeners = parse_ss_listeners(out if rc == 0 else "")
+    checks = bridge_expectations(listeners, https_port)
+
+    def add(name, ok, detail="", gate=True):
+        checks.append({"name": name, "ok": bool(ok), "gate": gate, "detail": detail})
+
+    active, svc = service_state()
+    add(f"{svc} active", active)
+    for unit in ("nym-bridge", "nginx"):
+        add(f"{unit} active", _run(["systemctl", "is-active", unit])[1].strip() == "active")
+    rc, o, _ = _run(["nginx", "-t"], timeout=15, merge=True)
+    add("nginx -t", rc == 0, "" if rc == 0 else (o or "").strip()[-200:])
+
+    rc, o, _ = _run(["iptables", "-S", "INPUT"], timeout=15)
+    if rc == 0:
+        policy = next((l.split()[2] for l in o.splitlines() if l.startswith("-P INPUT")), "?")
+        pat = _pm_dport_re(PORT)
+        has = any(l.startswith("-A INPUT") and l.rstrip().endswith("-j ACCEPT") and pat.search(l)
+                  for l in o.splitlines())
+        add(f"agent port {PORT} allowed in INPUT", has or policy == "ACCEPT",
+            f"policy {policy}, " + ("explicit ACCEPT rule" if has else "NO explicit rule"))
+        try:
+            with open("/etc/iptables/rules.v4") as f:
+                saved = any(l.startswith("-A INPUT") and pat.search(l) for l in f.read().splitlines())
+            add(f"agent port {PORT} in boot rules", saved or not has,
+                "" if saved else "/etc/iptables/rules.v4 has no rule for it", gate=False)
+        except Exception:
+            pass
+
+    host = hostname or (state or {}).get("hostname")
+    before = (state or {}).get("landing_sha_before")
+    if host and before and _LANDING_HOST_RE.match(host):
+        path = os.path.join(WEBROOT, host, "index.html")
+        now, managed = None, False
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            now = hashlib.sha256(data).hexdigest()
+            # a page deployed by maestro since the run is not damage — only a page
+            # that is neither the old one nor a maestro build is
+            managed = bool(_LANDING_VERSION_RE.search(data.decode("utf-8", "replace")))
+        except Exception:
+            pass
+        add("landing page intact", now == before or managed,
+            "" if (now == before or managed)
+            else "index.html is neither the page from before the upgrade nor a maestro build")
+    return checks, sorted(f"{pr}/{po} {p}" for (pr, po, p) in listeners
+                          if p in ("nginx", "nym-bridge"))
+
+
+def _bridge_version():
+    rc, out, _ = _run(["dpkg-query", "-W", "-f=${Version}", "nym-bridge"], timeout=10)
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+def _bridge_port(v, default=8443):
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 65535:
+        return None
+    return v
+
+
+def act_bridge_status(params):
+    """Read-only: what listens where, service health, and the last upgrade run."""
+    https_port = _bridge_port(params.get("https_port"))
+    if https_port is None:
+        return {"ok": False, "kind": "bridge", "error": "https_port must be an integer 1..65535"}
+    st = _bridge_read_state()
+    checks, listeners = _bridge_checks(https_port, st, params.get("hostname"))
+    listen = _nginx_listen()
+    host = (params.get("hostname") or (st or {}).get("hostname") or "").strip()
+    foreign = (nginx_foreign_listeners(listen, host)
+               if listen is not None and _LANDING_HOST_RE.match(host) and https_port != 443 else [])
+    return {"ok": True, "kind": "bridge", "agent_port": PORT, "https_port": https_port,
+            "nginx_listen": listen, "nginx_foreign_443": foreign,
+            "bridge_version": _bridge_version(), "nym": read_nym(),
+            "listeners": listeners, "checks": checks,
+            "passed": all(c["ok"] for c in checks if c["gate"]),
+            "running": _bridge_running(), "state": st}
+
+
+def act_bridge_upgrade(params):
+    """Stage the three reviewed upstream scripts and run them as a detached unit.
+    Returns immediately; progress via bridge_upgrade_status."""
+    def bad(msg):
+        return {"ok": False, "kind": "bridge", "error": msg}
+
+    host = (params.get("hostname") or "").strip()
+    if not _LANDING_HOST_RE.match(host):
+        return bad("hostname missing or not a valid FQDN")
+    email = (params.get("email") or "").strip()
+    if not _BRIDGE_EMAIL_RE.match(email):
+        return bad("email missing or invalid (certbot needs a contact address)")
+    https_port = _bridge_port(params.get("https_port"))
+    if https_port is None or https_port in (80, 8080, 9000, 9001):
+        return bad("https_port not usable")
+    if https_port == PORT:
+        return bad(f"the maestro agent itself listens on {PORT} — move the agent port first")
+    steps = params.get("steps") or list(BRIDGE_STEPS)
+    if (not isinstance(steps, list) or not steps or len(set(steps)) != len(steps)
+            or any(s not in BRIDGE_STEPS for s in steps)):
+        return bad("steps must be a non-empty subset of " + ", ".join(BRIDGE_STEPS))
+    steps = [s for s in BRIDGE_STEPS if s in steps]          # always in guide order
+    if _bridge_running():
+        return bad("a bridge upgrade is already running on this node")
+    if _distro_unit_active():
+        return bad("a distro upgrade is running on this node")
+
+    node_cfg = None
+    node_id = params.get("node_id")
+    if node_id:
+        if not isinstance(node_id, str) or not _BRIDGE_NODE_ID_RE.match(node_id):
+            return bad("node_id contains unexpected characters")
+        cand = f"/root/.nym/nym-nodes/{node_id}/config/config.toml"
+        if os.path.isfile(cand):
+            node_cfg = cand
+    if node_cfg is None and "bridge" in steps:
+        found = []
+        with contextlib.suppress(Exception):
+            for d in sorted(os.listdir("/root/.nym/nym-nodes")):
+                c = f"/root/.nym/nym-nodes/{d}/config/config.toml"
+                if os.path.isfile(c):
+                    found.append(c)
+        if len(found) != 1:
+            return bad("cannot pick the nym-node config.toml unambiguously under "
+                       f"/root/.nym/nym-nodes ({len(found)} found) — check the node_id in the registry")
+        node_cfg = found[0]
+
+    scripts = params.get("scripts") or {}
+    staged = {}
+    try:
+        os.makedirs(BRIDGE_DIR, mode=0o700, exist_ok=True)
+        for step in steps:
+            item = scripts.get(step) or {}
+            content = item.get("content")
+            if not isinstance(content, str) or not content.startswith("#!"):
+                return bad(f"no script content for step {step}")
+            raw = content.encode("utf-8")
+            if len(raw) > BRIDGE_SCRIPT_MAX:
+                return bad(f"script for step {step} is too large")
+            if hashlib.sha256(raw).hexdigest() != item.get("sha256"):
+                return bad(f"sha256 mismatch for the {step} script (transfer corrupted)")
+            path = os.path.join(BRIDGE_DIR, BRIDGE_SCRIPTS[step])
+            fd, tmp = tempfile.mkstemp(dir=BRIDGE_DIR, prefix=".script-")
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            os.chmod(tmp, 0o700)
+            rc, out, _ = _run(["bash", "-n", tmp], timeout=20, merge=True)
+            if rc != 0 and shutil.which("bash"):
+                os.unlink(tmp)
+                return bad(f"the {step} script fails bash -n: {(out or '').strip()[-200:]}")
+            os.replace(tmp, path)
+            staged[step] = path
+
+        run_params = {"state_file": BRIDGE_STATE, "log_file": BRIDGE_LOG,
+                      "work_dir": BRIDGE_DIR, "hostname": host, "email": email,
+                      "https_port": https_port, "agent_port": PORT, "webroot": WEBROOT,
+                      "steps": steps, "scripts": staged, "node_cfg": node_cfg}
+        with open(BRIDGE_RUNNER, "w") as f:
+            f.write(render_bridge_runner(run_params))
+        os.chmod(BRIDGE_RUNNER, 0o700)
+        with open(BRIDGE_STATE + ".tmp", "w") as f:
+            json.dump({"version": 1, "started_at": int(time.time()), "phase": "starting",
+                       "steps": [], "error": None, "finished_at": None, "hostname": host,
+                       "https_port": https_port, "landing_sha_before": None,
+                       "backups": {}, "notes": [], "requested_steps": steps}, f)
+        os.replace(BRIDGE_STATE + ".tmp", BRIDGE_STATE)
+        with open(BRIDGE_LOG, "w") as f:
+            f.write(time.strftime("[%H:%M:%S] ") + "bridge upgrade queued\n")
+    except Exception as e:
+        return bad(f"could not stage the bridge upgrade: {e}")
+
+    _run(["systemctl", "reset-failed", BRIDGE_UNIT], timeout=5)
+    py = sys.executable or "/usr/bin/python3"
+    rc, out, err = _run(["systemd-run", "--unit", BRIDGE_UNIT, "--collect",
+                         "--description", "nym-maestro bridge upgrade",
+                         "--property", "KillMode=process", "--setenv", "HOME=/root",
+                         py, BRIDGE_RUNNER], timeout=15)
+    if rc != 0:
+        return bad("systemd-run failed: " + ((err or out or "").strip() or f"exit {rc}"))
+    return {"ok": True, "kind": "bridge", "started": True, "steps": steps,
+            "node_cfg": node_cfg, "unit": BRIDGE_UNIT}
+
+
+def act_bridge_upgrade_status(params):
+    st = _bridge_read_state()
+    if not st:
+        return {"ok": True, "kind": "bridge", "state": None, "running": False}
+    running = _bridge_running()
+    res = {"ok": True, "kind": "bridge", "state": st, "running": running,
+           "log_tail": _tail_text(BRIDGE_LOG, 3000)}
+    if not running and not st.get("finished_at"):
+        # give systemd-run its start lag before calling a silent runner dead
+        if time.time() - (st.get("started_at") or 0) > 45:
+            res["dead"] = True
+        else:
+            res["running"] = True
+    if st.get("finished_at"):
+        checks, listeners = _bridge_checks(st.get("https_port") or 8443, st)
+        res.update(checks=checks, listeners=listeners, bridge_version=_bridge_version(),
+                   passed=all(c["ok"] for c in checks if c["gate"]))
+    return res
+
+
 EXEC_ACTIONS = {
     "os_info": act_os_info,
     "distro_upgrade": act_distro_upgrade,
@@ -4201,6 +5287,13 @@ EXEC_ACTIONS = {
     "service_file": act_service_file,
     "get_execstart": act_get_execstart,
     "update_agent": act_update_agent,
+    "agent_port_prepare": act_agent_port_prepare,
+    "agent_port_commit": act_agent_port_commit,
+    "agent_port_abort": act_agent_port_abort,
+    "agent_port_persist": act_agent_port_persist,
+    "bridge_status": act_bridge_status,
+    "bridge_upgrade": act_bridge_upgrade,
+    "bridge_upgrade_status": act_bridge_upgrade_status,
     "upgrade": act_upgrade,
     "backup": act_backup,
     "backup_cleanup": act_backup_cleanup,
@@ -4346,6 +5439,9 @@ class Handler(BaseHTTPRequestHandler):
         if fn is None:
             self._send(400, {"error": f"unknown action: {action}"})
             return
+        if action == "agent_port_commit" and isinstance(params, dict):
+            # which listener this request came in on — set here, never by the client
+            params = dict(params, _via_port=self.server.server_address[1])
         try:
             self._send(200, fn(params))
         except Exception as e:

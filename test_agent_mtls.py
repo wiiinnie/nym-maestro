@@ -261,6 +261,98 @@ try:
                                       "sha256": _sha, "create_missing": True})
         check("landing_deploy refuses a traversal hostname over mTLS",
               body.get("ok") is False and "hostname" in body.get("error", ""))
+
+    # 9. agent port migration: prepare -> probe -> commit (only via the new port)
+    NEW = PORT + 1
+    env_file = bundle / "agent.env"
+
+    def _px(port, action, params=None):
+        with httpx.Client(verify=cctx, timeout=10) as c:
+            return c.post(f"https://127.0.0.1:{port}/v1/exec",
+                          json={"action": action, "params": params or {}}).json()
+
+    def _st(port):
+        with httpx.Client(verify=cctx, timeout=5) as c:
+            return c.get(f"https://127.0.0.1:{port}/v1/status").json()
+
+    check("status reports the real listen port, no trial",
+          _st(PORT).get("listen_port") == PORT and _st(PORT).get("trial_port") is None)
+    check("port prepare rejects a privileged port",
+          _px(PORT, "agent_port_prepare", {"port": 443}).get("ok") is False)
+    check("port prepare rejects a non-int",
+          _px(PORT, "agent_port_prepare", {"port": "8484; reboot"}).get("ok") is False)
+    check("port commit without prepare is refused",
+          _px(PORT, "agent_port_commit", {"port": NEW}).get("ok") is False)
+
+    body = _px(PORT, "agent_port_prepare", {"port": NEW, "firewall": False})
+    check("port prepare opens a trial listener",
+          body.get("ok") is True and body.get("trial_port") == NEW and wait_port("127.0.0.1", NEW))
+    st_new = _st(NEW)
+    check("trial listener serves full mTLS status, still reports the old listen port",
+          st_new.get("listen_port") == PORT and st_new.get("trial_port") == NEW)
+    rejected = False
+    try:
+        with httpx.Client(verify=ca, timeout=5) as c:
+            c.get(f"https://127.0.0.1:{NEW}/v1/status")
+    except Exception:
+        rejected = True
+    check("trial listener rejects an uncertified client too", rejected)
+    check("prepare is idempotent",
+          _px(PORT, "agent_port_prepare", {"port": NEW, "firewall": False}).get("ok") is True)
+
+    env_before = env_file.read_text()
+    body = _px(PORT, "agent_port_commit", {"port": NEW, "restart": False})
+    check("commit arriving on the OLD port is refused, agent.env untouched",
+          body.get("ok") is False and "must arrive on port" in body.get("error", "")
+          and env_file.read_text() == env_before)
+    body = _px(PORT, "agent_port_commit", {"port": NEW, "restart": False, "_via_port": NEW})
+    check("a client cannot spoof the arrival port",
+          body.get("ok") is False and env_file.read_text() == env_before)
+
+    body = _px(PORT, "agent_port_abort")
+    check("abort stops the trial listener",
+          body.get("stopped") is True and not wait_port("127.0.0.1", NEW, timeout=1))
+    check("commit after abort is refused",
+          _px(PORT, "agent_port_commit", {"port": NEW, "restart": False}).get("ok") is False)
+
+    _px(PORT, "agent_port_prepare", {"port": NEW, "firewall": False})
+    wait_port("127.0.0.1", NEW)
+    body = _px(NEW, "agent_port_commit", {"port": NEW, "restart": False})
+    env_after = env_file.read_text()
+    check("commit via the new port rewrites agent.env",
+          body.get("ok") is True and f"MAESTRO_AGENT_PORT={NEW}\n" in env_after
+          and f"MAESTRO_AGENT_PORT={PORT}" not in env_after)
+    check("commit keeps the other agent.env lines",
+          "MAESTRO_NYM_SERVICE=nym-node.service" in env_after
+          and env_after.count("MAESTRO_AGENT_PORT=") == 1)
+    check("commit leaves a backup of the old agent.env",
+          Path(body.get("backup", "/nonexistent")).read_text() == env_before)
+
+    # simulate the systemd restart: the agent comes back with the port from agent.env
+    proc.terminate()
+    proc.wait(timeout=5)
+    env_port = [l.split("=", 1)[1] for l in env_after.splitlines()
+                if l.startswith("MAESTRO_AGENT_PORT=")][0]
+    proc = subprocess.Popen([sys.executable, str(bundle / "agent.py")],
+                            env=dict(agent_env, MAESTRO_AGENT_PORT=env_port),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    check("restarted agent listens on the new port", wait_port("127.0.0.1", NEW))
+    check("restarted agent reports the new listen port and no trial",
+          _st(NEW).get("listen_port") == NEW and _st(NEW).get("trial_port") is None)
+    check("old port is released", not wait_port("127.0.0.1", PORT, timeout=1))
+    check("prepare for the port it is already on is a no-op",
+          _px(NEW, "agent_port_prepare", {"port": NEW}).get("already") is True)
+
+    # 9b. firewall mirroring keeps source restrictions, ignores non-ACCEPT / other ports
+    _c = _agentmod._pm_clone_rule
+    check("clone keeps a source restriction",
+          _c("-A INPUT -s 203.0.113.7/32 -p tcp -m tcp --dport 8443 -j ACCEPT", 8443, 8484)
+          == "-A INPUT -s 203.0.113.7/32 -p tcp -m tcp --dport 8484 -j ACCEPT")
+    check("clone ignores other ports, ranges, DROPs and other chains",
+          _c("-A INPUT -p tcp -m tcp --dport 84430 -j ACCEPT", 8443, 8484) is None
+          and _c("-A INPUT -p tcp -m tcp --dport 8443:8450 -j ACCEPT", 8443, 8484) is None
+          and _c("-A INPUT -p tcp -m tcp --dport 8443 -j DROP", 8443, 8484) is None
+          and _c("-A FORWARD -p tcp -m tcp --dport 8443 -j ACCEPT", 8443, 8484) is None)
 finally:
     proc.terminate()
     try:
