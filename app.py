@@ -1115,7 +1115,7 @@ class NodeCreate(BaseModel):
     name: str
     ip: str
     hostname: str = ""
-    agent_port: int = 8443
+    agent_port: int = 8484
     agent_fp: str = ""
     service_name: str = ""
     binary_path: str = ""
@@ -1155,6 +1155,11 @@ class ExecRequest(BaseModel):
 class AgentUpdateRequest(BaseModel):
     node_ids: list[str]   # maestro uids
     restart: bool = False
+
+
+class AgentPortRequest(BaseModel):
+    node_ids: list[str]   # maestro uids
+    port: int = 8484
 
 
 class BackupRequest(BaseModel):
@@ -3331,6 +3336,189 @@ async def agent_update(payload: AgentUpdateRequest, request: Request):
     status = "done" if ok_count == len(results) else ("failed" if ok_count == 0 else "partial")
     store.finish_job(job_id, status)
     return {"job_id": job_id, "status": status, "version": version, "sha256": sha, "results": results}
+
+
+def _agent_exc_msg(e) -> str:
+    """agent_exec raises for status and httpx's message drops the body — dig the
+    agent's own error out of the response."""
+    msg = str(e) or type(e).__name__
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        try:
+            msg = ((resp.json() or {}).get("error") or "").strip() or msg
+        except Exception:
+            pass
+    return msg
+
+
+async def _agent_status_at(app_, node: dict, port: int, timeout: float = 8.0):
+    """The node's /v1/status on an explicit port (full mTLS verification), or None."""
+    url = f"https://{node['ip']}:{port}/v1/status"
+    try:
+        async with httpx.AsyncClient(verify=app_.state.pki.mtls_context(), timeout=timeout) as c:
+            r = await c.get(url)
+            r.raise_for_status()
+            return r.json()
+    except Exception:
+        return None
+
+
+AGENT_PORT_SETTLE_S = 75    # how long a committed agent may take to come back
+
+
+async def _migrate_agent_port(app_, store, node: dict, new: int) -> dict:
+    """Move one agent to a new listen port without ever losing the node.
+
+    prepare (agent opens the firewall + a second listener on `new`) -> probe `new`
+    from here -> commit THROUGH `new` -> wait for the restarted agent on `new` ->
+    only then point the registry at it. Any failure before commit leaves the agent
+    and the registry exactly where they were.
+    """
+    old = node["agent_port"]
+    res = {"kind": "agent_port", "old_port": old, "port": new, "steps": []}
+    step = res["steps"].append
+
+    def adopt(note):
+        try:
+            store.update_node(node["uid"], {"agent_port": new})
+        except Conflict as e:
+            res.update(ok=False, error=f"agent is on {new} but the registry refused it: {e}")
+            return res
+        step(note)
+        res["ok"] = True
+        return res
+
+    if old == new:
+        st = await _agent_status_at(app_, node, new)
+        res.update(ok=bool(st), already=True)
+        if not st:
+            res["error"] = f"registry already says {new}, but the agent does not answer there"
+            return res
+        # re-running on a migrated node (re)checks that the firewall opening is in
+        # the boot rules too — heals nodes whose old rule was never saved
+        try:
+            per = await agent_exec(app_, node, "agent_port_persist", {}, timeout=60)
+            res["firewall"] = per.get("firewall")
+        except Exception as e:
+            msg = _agent_exc_msg(e)
+            res["note"] = ("update the agent to 0.12.11 to check reboot persistence"
+                           if "unknown action" in msg else f"persistence check failed: {msg}")
+        return res
+
+    # 1. prepare — over the old port
+    try:
+        prep = await agent_exec(app_, node, "agent_port_prepare", {"port": new}, timeout=120)
+    except Exception as e:
+        msg = _agent_exc_msg(e)
+        if "unknown action" in msg:
+            res.update(ok=False, error="this node's agent is too old to move its port (needs "
+                                       "0.12.10) — push the current agent first with Update agent")
+            return res
+        # an earlier run may have committed and died before updating the registry
+        st = await _agent_status_at(app_, node, new)
+        if st and st.get("listen_port") == new:
+            return adopt(f"agent was already listening on {new}; registry updated")
+        res.update(ok=False, error=f"prepare failed on port {old}: {msg}")
+        return res
+    res["firewall"] = prep.get("firewall")
+    if not prep.get("ok"):
+        res.update(ok=False, error=prep.get("error") or "prepare failed")
+        return res
+    if prep.get("already"):
+        return adopt(f"agent already listens on {new}; registry updated")
+    step(f"agent opened a trial listener on {new}")
+
+    async def abort():
+        try:
+            await agent_exec(app_, node, "agent_port_abort", {}, timeout=20)
+            step("trial listener stopped")
+        except Exception:
+            step("could not stop the trial listener (it expires on its own)")
+
+    # 2. probe the new port from here — the only test that covers provider firewalls
+    st = None
+    for _ in range(3):
+        st = await _agent_status_at(app_, node, new)
+        if st:
+            break
+        await asyncio.sleep(2)
+    if not st:
+        await abort()
+        res.update(ok=False, error=(
+            f"port {new} is not reachable from the orchestrator although the agent listens "
+            f"on it — most likely a provider/cloud firewall in front of the node. Nothing "
+            f"was changed: the agent is still on {old}."))
+        return res
+    step(f"port {new} reachable over mTLS")
+
+    # 3. commit — through the new port
+    try:
+        com = await agent_exec(app_, dict(node, agent_port=new), "agent_port_commit",
+                               {"port": new}, timeout=30)
+    except Exception as e:
+        com = {"ok": False, "error": _agent_exc_msg(e)}
+    if not com.get("ok"):
+        await abort()
+        res.update(ok=False, error=f"commit failed, agent still on {old}: {com.get('error')}")
+        return res
+    step("agent.env updated, agent restarting")
+
+    # 4. the restarted agent must report the new port as its real listen port
+    deadline = time.monotonic() + AGENT_PORT_SETTLE_S
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        st = await _agent_status_at(app_, node, new, timeout=5.0)
+        if st and st.get("listen_port") == new:
+            return adopt(f"agent restarted on {new}; registry updated")
+    if await _agent_status_at(app_, node, old):
+        res.update(ok=False, error=(
+            f"the agent did not switch: it still answers on {old} (the unit seems to take "
+            f"its port from somewhere other than agent.env). Registry unchanged."))
+    else:
+        res.update(ok=False, error=(
+            f"the agent answers on neither {old} nor {new} after the restart — check "
+            f"`journalctl -u nym-maestro-agent` on the node. Registry unchanged."))
+    return res
+
+
+@app.post("/api/agent/port")
+async def agent_port(payload: AgentPortRequest, request: Request):
+    """Move the selected agents to another listen port (default 8484)."""
+    app_ = request.app
+    _require_pki(request)
+    store = app_.state.store
+    new = payload.port
+    if not 1024 <= new <= 65535:
+        raise HTTPException(400, "port must be 1024..65535")
+    nodes = [n for n in (store.get_node(i) for i in payload.node_ids) if n]
+    if not nodes:
+        raise HTTPException(400, "no valid target nodes")
+
+    job_id = uuid.uuid4().hex
+    store.record_job(job_id, "agent_port", json.dumps({"port": new, "nodes": len(nodes)}),
+                     len(nodes))
+    sem = asyncio.Semaphore(4)
+
+    async def run_one(node):
+        async with sem:
+            try:
+                res = await _migrate_agent_port(app_, store, node, new)
+            except Exception as e:
+                res = {"kind": "agent_port", "ok": False, "old_port": node["agent_port"],
+                       "port": new, "error": f"unexpected: {e}"}
+        ok = bool(res.get("ok"))
+        store.record_target(job_id, node["uid"], "done" if ok else "failed", None, json.dumps(res))
+        store.audit("ui", "agent_port", job_id, node["uid"], json.dumps(res))
+        return {"uid": node["uid"], "node_id": node["node_id"], "name": node["name"],
+                "ok": ok, "result": res}
+
+    results = list(await asyncio.gather(*[run_one(n) for n in nodes]))
+    ok_count = sum(1 for r in results if r["ok"])
+    status = "done" if ok_count == len(results) else ("failed" if ok_count == 0 else "partial")
+    store.finish_job(job_id, status)
+    fresh = [n for n in (store.get_node(r["uid"]) for r in results) if n]
+    await repoll_nodes(app_, fresh)
+    return {"job_id": job_id, "status": status, "port": new, "results": results}
 
 
 def main():

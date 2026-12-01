@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     name           TEXT NOT NULL UNIQUE,
     ip             TEXT NOT NULL,
     hostname       TEXT,
-    agent_port     INTEGER NOT NULL DEFAULT 8443,
+    agent_port     INTEGER NOT NULL DEFAULT 8484,
     agent_fp       TEXT,                 -- pinned agent server-cert fingerprint
     service_name   TEXT,                 -- override; NULL = auto-discover
     binary_path    TEXT,                 -- override; NULL = auto-discover

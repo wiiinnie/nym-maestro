@@ -3,7 +3,7 @@
 
     python pki.py init                 create CA + orchestrator client cert
     python pki.py enroll CH01          issue a server cert + build a deploy bundle
-    python pki.py enroll CH01 --ip 1.2.3.4 --port 8443
+    python pki.py enroll CH01 --ip 1.2.3.4 --port 8484
     python pki.py list                 show issued bundles
 
 The CA private key never leaves this machine. Each node only receives its own
@@ -192,7 +192,7 @@ def cmd_enroll(args):
                 f"first, or pass --ip")
         ip = node["ip"]
         port = port or node["agent_port"]
-    port = port or 8443
+    port = port or 8484
 
     out, fp = enroll(d, args.name, ip, port)
 
@@ -232,7 +232,7 @@ def main():
     p = sub.add_parser("enroll", help="issue a server cert and build a deploy bundle")
     p.add_argument("name")
     p.add_argument("--ip", help="node IP (default: looked up from the registry)")
-    p.add_argument("--port", type=int, help="agent port (default: from registry or 8443)")
+    p.add_argument("--port", type=int, help="agent port (default: from registry or 8484)")
     p.set_defaults(func=cmd_enroll)
 
     p = sub.add_parser("list", help="list issued bundles")

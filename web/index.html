@@ -551,6 +551,7 @@
     <button id="btn-extra-blocks" onclick="openExtraBlocks()" disabled title="Install/verify NYM-EXIT abuse blocklist">Extra blocks</button>
     <button id="btn-concurrency" onclick="openConcurrency()" disabled title="Per-client concurrent-connection cap on high ports (anti-BitTorrent)">Nym concurrency</button>
     <button id="btn-update-agent" onclick="openAgentUpdate()" disabled title="Push the local agent to selected nodes">Update agent</button>
+    <button id="btn-agent-port" onclick="openAgentPort()" disabled title="Move the agent's mTLS listen port on the selected nodes (firewall + agent + registry)">Agent port</button>
     <button id="btn-distro" onclick="openDistro()" disabled title="Dry-run check of distro versions, compatibility & CVEs; rolling headless OS upgrades">OS upgrade</button>
     <button id="btn-landing" onclick="openLanding()" title="Rebuild and deploy the public node-overview page">Landing page</button>
     <button id="btn-tg" onclick="openTgPost()" title="Draft the Telegram delegation post from live stake saturation">TG post</button>
@@ -638,7 +639,7 @@
     </div>
     <div class="grid2">
       <div class="field"><label for="f-hostname">Hostname</label><input id="f-hostname" placeholder="optional"></div>
-      <div class="field"><label for="f-agent_port">Agent port</label><input id="f-agent_port" type="number" value="8443"></div>
+      <div class="field"><label for="f-agent_port">Agent port</label><input id="f-agent_port" type="number" value="8484"></div>
     </div>
     <div class="field">
       <label for="f-notes">Notes</label>
@@ -726,6 +727,21 @@
       <span class="spacer" style="flex:1"></span>
       <button class="ghost" onclick="closeAU()">Cancel</button>
       <button class="primary" id="au-apply" onclick="applyAgentUpdate()">Push</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="ap-overlay">
+  <div class="modal">
+    <h2>Move agent port</h2>
+    <p class="hint" id="ap-sub" style="margin-top:-8px"></p>
+    <div class="field"><label for="ap-port">New agent port</label><input id="ap-port" type="number" min="1024" max="65535" value="8484"></div>
+    <p class="hint">Per node: the agent opens the new port in the node firewall (mirroring the rules of the current port) and listens on it <b>in addition</b>. Only after the orchestrator has reached the new port over mTLS is <span class="mono">agent.env</span> rewritten and the agent restarted; the registry follows last. If the new port is not reachable (e.g. a provider firewall), nothing changes and the node stays on its current port.</p>
+    <p class="f2b-warn" style="margin-bottom:0">Needs agent <span class="mono">0.12.10</span> — push it first with <b>Update agent</b>. Try one node before selecting the fleet. The firewall rule of the old port is left in place.</p>
+    <div class="modal-actions">
+      <span class="spacer" style="flex:1"></span>
+      <button class="ghost" onclick="closeAP()">Cancel</button>
+      <button class="primary" id="ap-apply" onclick="applyAgentPort()">Move</button>
     </div>
   </div>
 </div>
@@ -2806,6 +2822,8 @@ function updateBulk(){
   document.getElementById('btn-concurrency').disabled = reachable.length === 0;
   document.getElementById('btn-upgrade').disabled = reachable.length === 0;
   document.getElementById('btn-update-agent').disabled = reachable.length === 0;
+  // not "reachable": a node whose registry port is stale must stay selectable to re-adopt it
+  document.getElementById('btn-agent-port').disabled = sel.length === 0;
   document.getElementById('btn-distro').disabled = reachable.length === 0;
   if(sel.length === 0) note.textContent = 'Select one or more nodes to act on them.';
   else note.textContent = sel.length + ' selected · ' + reachable.length + ' reachable';
@@ -2850,7 +2868,7 @@ function openModal(mode, node){
   setField('f-name', node ? node.name : '');
   setField('f-ip', node ? node.ip : '');
   setField('f-hostname', node ? node.hostname : '');
-  setField('f-agent_port', node ? node.agent_port : 8443);
+  setField('f-agent_port', node ? node.agent_port : 8484);
   setField('f-notes', node ? node.notes : '');
   document.getElementById('f-enabled').checked = node ? node.enabled : true;
   document.getElementById('modal-delete').style.display = mode === 'edit' ? 'inline-flex' : 'none';
@@ -2868,7 +2886,7 @@ async function saveNode(){
     name: document.getElementById('f-name').value.trim(),
     ip: document.getElementById('f-ip').value.trim(),
     hostname: document.getElementById('f-hostname').value.trim(),
-    agent_port: parseInt(document.getElementById('f-agent_port').value, 10) || 8443,
+    agent_port: parseInt(document.getElementById('f-agent_port').value, 10) || 8484,
     notes: document.getElementById('f-notes').value.trim(),
     enabled: document.getElementById('f-enabled').checked,
   };
@@ -3020,6 +3038,33 @@ async function applyAgentUpdate(){
   }catch(e){ toast(e.message, true); }
   btn.disabled = false; btn.textContent = 'Push';
   setTimeout(load, 3500);  // agents may restart; refresh after they settle
+}
+
+// --- move the agent's listen port (prepare → probe → commit, per node) -----
+let apTargets = [];
+function openAgentPort(){
+  const sel = selectedNodes();
+  if(sel.length === 0) return;
+  apTargets = sel;
+  const ports = [...new Set(sel.map(n => n.agent_port))].join(', ');
+  document.getElementById('ap-sub').textContent =
+    sel.length + ' selected node(s), currently on port ' + ports + '.';
+  document.getElementById('ap-overlay').classList.add('open');
+}
+function closeAP(){ document.getElementById('ap-overlay').classList.remove('open'); }
+async function applyAgentPort(){
+  const port = parseInt(document.getElementById('ap-port').value, 10);
+  if(!(port >= 1024 && port <= 65535)){ toast('Port must be 1024..65535', true); return; }
+  const btn = document.getElementById('ap-apply');
+  btn.disabled = true; btn.textContent = 'Moving… (up to ~2 min)';
+  try{
+    const r = await api('/api/agent/port', {method:'POST', body: JSON.stringify(
+      {node_ids: apTargets.map(n => n.uid), port})});
+    closeAP();
+    showResults('Agent port → ' + r.port, r.results);
+  }catch(e){ toast(e.message, true); }
+  btn.disabled = false; btn.textContent = 'Move';
+  load();
 }
 
 // --- upgrade nym-node -----------------------------------------------------
@@ -4611,6 +4656,20 @@ function buildResultCards(container, results){
         (res.verified ? ' · verified on disk' : '')));
       if(res.path) card.append(el('div','sub', res.path));
     }
+    if(res.kind === 'agent_port'){
+      if(res.already) card.append(el('div','sub', 'already on port ' + res.port));
+      if(res.note){ const e = el('div','sub', res.note); e.style.color = 'var(--warn)'; card.append(e); }
+      else if(r.ok) card.append(el('div','sub', 'port ' + res.old_port + ' → ' + res.port));
+      (res.steps || []).forEach(t => card.append(el('div','sub', '✓ ' + t)));
+      const fw = res.firewall;
+      if(fw){
+        card.append(el('div','sub', 'firewall: ' + fw.backend +
+          ((fw.rules || []).length ? ' · ' + fw.rules.length + ' rule(s)' : ' · no rule needed/added') +
+          (fw.persisted === true ? ' · persisted' : '')));
+        (fw.rules || []).forEach(t => card.append(el('div','sub mono', t)));
+        (fw.warnings || []).forEach(t => { const e = el('div','sub', '⚠ ' + t); e.style.color = 'var(--warn)'; card.append(e); });
+      }
+    }
     if(res.kind === 'concurrency'){
       if(res.skipped) head.append(el('span','pill muted','skipped'));
       const st = res.state;
@@ -5583,6 +5642,7 @@ document.getElementById('overlay').addEventListener('click', e => { if(e.target.
 document.getElementById('toggle-overlay').addEventListener('click', e => { if(e.target.id === 'toggle-overlay') closeToggle(); });
 document.getElementById('sf-overlay').addEventListener('click', e => { if(e.target.id === 'sf-overlay') closeSF(); });
 document.getElementById('au-overlay').addEventListener('click', e => { if(e.target.id === 'au-overlay') closeAU(); });
+document.getElementById('ap-overlay').addEventListener('click', e => { if(e.target.id === 'ap-overlay') closeAP(); });
 document.getElementById('up-overlay').addEventListener('click', e => { if(e.target.id === 'up-overlay') closeUp(); });
 document.getElementById('res-overlay').addEventListener('click', e => { if(e.target.id === 'res-overlay') closeRes(); });
 document.getElementById('tput-overlay').addEventListener('click', e => { if(e.target.id === 'tput-overlay') closeTput(); });
@@ -5596,7 +5656,7 @@ document.getElementById('tg-overlay').addEventListener('click', e => { if(e.targ
 document.getElementById('du-overlay').addEventListener('click', e => { if(e.target.id === 'du-overlay') closeDistro(); });
 document.getElementById('ac-overlay').addEventListener('click', e => { if(e.target.id === 'ac-overlay') closeAbCase(); });
 document.getElementById('at-overlay').addEventListener('click', e => { if(e.target.id === 'at-overlay') closeAbTemplate(); });
-document.addEventListener('keydown', e => { if(e.key === 'Escape'){ closeModal(); closeToggle(); closeSF(); closeAU(); closeUp(); closeRes(); closeTput(); closeF2b(); closeSsh(); closeWallets(); closeWalletManage(); closeLanding(); closeConcurrency(); closeTgPost(); closeDistro(); closeAbCase(); closeAbTemplate(); } });
+document.addEventListener('keydown', e => { if(e.key === 'Escape'){ closeModal(); closeToggle(); closeSF(); closeAU(); closeAP(); closeUp(); closeRes(); closeTput(); closeF2b(); closeSsh(); closeWallets(); closeWalletManage(); closeLanding(); closeConcurrency(); closeTgPost(); closeDistro(); closeAbCase(); closeAbTemplate(); } });
 
 health();
 load();

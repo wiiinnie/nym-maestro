@@ -262,7 +262,7 @@ class Store:
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         uid, d["node_id"], d["name"], d["ip"], _nz(d.get("hostname")),
-                        d.get("agent_port") or 8443, _nz(d.get("agent_fp")),
+                        d.get("agent_port") or 8484, _nz(d.get("agent_fp")),
                         _nz(d.get("service_name")), _nz(d.get("binary_path")),
                         _nz(d.get("notes")), 1 if d.get("enabled", True) else 0,
                     ),
