@@ -1676,11 +1676,12 @@ def abuse_draft(body: AbuseDraftRequest, request: Request):
     case_id = body.case_id.strip() or abuse.extract_case_id(text)
     ips = abuse.extract_ips(text)
     # match a reported IP against the fleet registry -> node name + our own ip
-    node_name, matched_ip = "", ""
+    node_name, matched_ip, node_url = "", "", ""
     fleet = {n["ip"]: n for n in store.list_nodes()}
     for ip in ips:
         if ip in fleet:
             node_name, matched_ip = fleet[ip]["name"], ip
+            node_url = abuse.node_notice_url(fleet[ip].get("hostname"))
             break
     complainant = body.complainant.strip() or abuse.guess_complainant(
         text, store.abuse_distinct("complainant"))
@@ -1698,10 +1699,11 @@ def abuse_draft(body: AbuseDraftRequest, request: Request):
         template = store.get_config(_ABUSE_TEMPLATE_KEY) or abuse.DEFAULT_TEMPLATE
         reply = abuse.render_reply(template, case_id,
                                    matched_ip or (ips[0] if ips else ""),
-                                   addressee=provider)
+                                   addressee=provider, node_url=node_url)
         source = "generated from template (no prior case for this complainant)" \
             if complainant else "generated from template"
     return {"case_id": case_id, "ips": ips, "node_name": node_name,
+            "node_url": node_url,
             "ip": matched_ip or (ips[0] if ips else ""),
             "complainant": complainant, "provider": provider,
             "reply": reply, "source": source,

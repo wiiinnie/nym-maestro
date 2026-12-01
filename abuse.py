@@ -12,6 +12,11 @@ Reply canon (all present in DEFAULT_TEMPLATE, keep them when editing):
   Hermes Blockchain Ventures, fully compliant with German and EU law ·
   no client data · no logs · tight exit policy (link) · rate limiting to
   mitigate abuse · we take this seriously.
+
+The public notice page of the reported node is linked as {node_url}. It is
+always the plain http:// address: since the nym-bridge upgrade (Dec 2026) port
+443 on the gateways belongs to the bridge, so https://<hostname>/ no longer
+reaches the page (https only on :8443).
 """
 import ipaddress
 import re
@@ -20,6 +25,8 @@ EXIT_POLICY_URL = "https://nymtech.net/.wellknown/network-requester/exit-policy.
 
 # Placeholders are literal {case_id} / {ip} tokens replaced by render_reply()
 # (plain str.replace, NOT str.format — the template may contain braces).
+# {node_url} is optional data: a line containing it is dropped entirely when the
+# reported IP could not be matched to one of our nodes.
 DEFAULT_TEMPLATE = """\
 Dear {addressee},
 
@@ -32,6 +39,9 @@ customer of ours: as the operator of an exit gateway we act as a mere conduit \
 and only relay traffic on behalf of anonymous users of the network. This node \
 is operated by Hermes Blockchain Ventures and fully complies with German and \
 EU law.
+
+A public notice identifying this server as a Nym exit gateway, together with \
+the complete list of our gateway IP addresses, is available at {node_url}
 
 Regarding your report:
 
@@ -139,11 +149,28 @@ def guess_provider(text: str, known: list) -> str:
 DEFAULT_ADDRESSEE = "Sir or Madam"
 
 
+def node_notice_url(hostname: str) -> str:
+    """Public notice page of a node. Deliberately http:// — on the gateways
+    port 443 is the nym-bridge, not the web server."""
+    hostname = (hostname or "").strip()
+    return f"http://{hostname}" if hostname else ""
+
+
+_NODE_URL_LINE_RE = re.compile(r"^[^\n]*\{node_url\}[^\n]*\n?(?:[ \t]*\n)?", re.M)
+
+
 def render_reply(template: str, case_id: str = "", ip: str = "",
-                 addressee: str = "") -> str:
+                 addressee: str = "", node_url: str = "") -> str:
     """Fill the template. Missing values degrade to readable text, never to an
-    empty hole: the operator sees [CASE-ID] and fixes it before sending."""
-    return ((template or DEFAULT_TEMPLATE)
+    empty hole: the operator sees [CASE-ID] and fixes it before sending. The
+    node-url line is the exception — without a matched node it is removed
+    (with its blank line), because a sentence pointing nowhere is worse than none."""
+    template = template or DEFAULT_TEMPLATE
+    if node_url:
+        template = template.replace("{node_url}", node_url)
+    else:
+        template = _NODE_URL_LINE_RE.sub("", template)
+    return (template
             .replace("{addressee}", addressee or DEFAULT_ADDRESSEE)
             .replace("{case_id}", case_id or CASE_ID_PLACEHOLDER)
             .replace("{ip}", ip or "listed in your report"))

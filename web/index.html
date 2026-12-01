@@ -1191,6 +1191,7 @@
     <p class="hint" style="margin-top:-8px">Used when a complainant has no prior case. Placeholders
       <span class="mono">{addressee}</span> (the provider, e.g. "ATW" — falls back to "Sir or Madam"),
       <span class="mono">{case_id}</span> and <span class="mono">{ip}</span> are filled at draft time.
+      <span class="mono">{node_url}</span> becomes the reported node's public notice page (<span class="mono">http://&lt;hostname&gt;</span>); its whole line is dropped when the IP matches none of our nodes.
       Save an empty template to reset to the built-in default.</p>
     <div class="field"><textarea id="at-text" rows="18"></textarea></div>
     <div class="modal-actions">

@@ -173,5 +173,28 @@ with tempfile.TemporaryDirectory() as td:
           st2.abuse_create({"complainant": "X", "reply_text": "r"}) >= 1)
     st2.close()
 
+# node notice url: http only, line vanishes without a matched node
+URL = abuse.node_notice_url(" nym-exit-xx01.example.org ")
+check("node url is plain http (443 belongs to the bridge)",
+      URL == "http://nym-exit-xx01.example.org" and abuse.node_notice_url("") == "")
+rn = abuse.render_reply(abuse.DEFAULT_TEMPLATE, "C-1234", "203.0.113.9", node_url=URL)
+check("matched node: notice sentence carries the url",
+      "is available at http://nym-exit-xx01.example.org\n\nRegarding your report:" in rn
+      and "{node_url}" not in rn and "https://nym-exit" not in rn)
+r0 = abuse.render_reply(abuse.DEFAULT_TEMPLATE, "C-1234", "203.0.113.9")
+check("unmatched ip: the whole notice line is dropped, no hole, no double blank line",
+      "{node_url}" not in r0 and "public notice" not in r0
+      and "EU law.\n\nRegarding your report:" in r0 and "\n\n\n" not in r0)
+check("the rest of the reply is identical with and without the notice line",
+      rn.replace("A public notice identifying this server as a Nym exit gateway, together with "
+                 "the complete list of our gateway IP addresses, is available at "
+                 "http://nym-exit-xx01.example.org\n\n", "") == r0)
+check("a custom template without the placeholder is untouched",
+      abuse.render_reply("Dear {addressee},\ncase {case_id}\n", "X-99", "", node_url=URL)
+      == "Dear Sir or Madam,\ncase X-99\n")
+check("canon survives the new sentence",
+      all(k in rn for k in ("mere conduit", "Hermes Blockchain Ventures", "no logs",
+                            "exit policy", "rate limiting", "seriously")))
+
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)
