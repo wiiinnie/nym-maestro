@@ -71,7 +71,7 @@ Create a sudo user on the node (your deployment user)
        ↓
 Enable passwordless sudo for that user
        ↓
-Open port 8443 (the maestro agent port)
+Open port 8484 (the maestro agent port)
        ↓
 Run enroll + deploy from your Mac (uses password SSH — this is the only time)
        ↓
@@ -98,21 +98,21 @@ echo "<your-user> ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/maestro-use
 sudo chmod 440 /etc/sudoers.d/maestro-user
 ```
 
-**5. On the node — open port 8443**
+**5. On the node — open port 8484**
 
-The maestro agent listens on port 8443 (mTLS). Open it before deploying:
+The maestro agent listens on port 8484 (mTLS). Open it before deploying:
 
 ```bash
 # iptables (Debian/Ubuntu default):
-sudo iptables -I INPUT -p tcp --dport 8443 -j ACCEPT
+sudo iptables -I INPUT -p tcp --dport 8484 -j ACCEPT
 sudo apt install -y iptables-persistent
 sudo netfilter-persistent save
 
 # UFW (if active instead):
-sudo ufw allow 8443/tcp
+sudo ufw allow 8484/tcp
 ```
 
-Verify: `sudo iptables -L INPUT -n | grep 8443`
+Verify: `sudo iptables -L INPUT -n | grep 8484`
 
 **6. On your Mac — enroll and deploy**
 
@@ -126,12 +126,12 @@ scp dist/AT01/* <your-user>@<node-ip>:/tmp/maestro-deploy/
 ssh <your-user>@<node-ip> 'sudo bash -c "cd /tmp/maestro-deploy && bash install.sh"'
 ```
 
-The agent installs as `nym-maestro-agent.service` (systemd, port 8443).
+The agent installs as `nym-maestro-agent.service` (systemd, port 8484).
 
 **7. Add the node in the dashboard**
 
 Open `http://127.0.0.1:7766` → **Add node** → enter name (e.g. `AT01`), IP,
-port (default `8443`). Click **Refresh** or wait 30 s — the node goes green.
+port (default `8484`). Click **Refresh** or wait 30 s — the node goes green.
 
 **8. Switch to key-based SSH (disable password login)**
 
@@ -433,7 +433,7 @@ GET    /api/wallet/rewards-files           list per-withdrawal CSVs + totals
 GET    /api/wallet/rewards-file/{name}     download one dated withdrawal CSV
 ```
 
-### Agent (mTLS, port 8443, on each node)
+### Agent (mTLS, port 8484, on each node)
 
 ```
 GET    /v1/health

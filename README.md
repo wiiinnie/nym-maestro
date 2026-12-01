@@ -79,7 +79,7 @@ Create a sudo user on the node (your deployment user)
        ↓
 Enable passwordless sudo for that user
        ↓
-Open port 8443 (the maestro agent port)
+Open port 8484 (the maestro agent port)
        ↓
 Run enroll + deploy from your workstation (uses password SSH — this is the only time)
        ↓
@@ -106,21 +106,21 @@ echo "<your-user> ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/maestro-use
 sudo chmod 440 /etc/sudoers.d/maestro-user
 ```
 
-**5. On the node — open port 8443**
+**5. On the node — open port 8484**
 
-The maestro agent listens on port 8443 (mTLS). Open it before deploying:
+The maestro agent listens on port 8484 (mTLS). Open it before deploying:
 
 ```bash
 # iptables (Debian/Ubuntu default):
-sudo iptables -I INPUT -p tcp --dport 8443 -j ACCEPT
+sudo iptables -I INPUT -p tcp --dport 8484 -j ACCEPT
 sudo apt install -y iptables-persistent
 sudo netfilter-persistent save
 
 # UFW (if active instead):
-sudo ufw allow 8443/tcp
+sudo ufw allow 8484/tcp
 ```
 
-Verify: `sudo iptables -L INPUT -n | grep 8443`
+Verify: `sudo iptables -L INPUT -n | grep 8484`
 
 **6. On your workstation — enroll and deploy**
 
@@ -134,12 +134,31 @@ scp dist/AT01/* <your-user>@<node-ip>:/tmp/maestro-deploy/
 ssh <your-user>@<node-ip> 'sudo bash -c "cd /tmp/maestro-deploy && bash install.sh"'
 ```
 
-The agent installs as `nym-maestro-agent.service` (systemd, port 8443).
+The agent installs as `nym-maestro-agent.service` (systemd, port 8484).
+
+> **Nym bridge upgrade (HTTPS → 8443, bridge on 443/2222, NTM firewall):**
+> `.venv/bin/python bridge_rollout.py --check --all` shows where each node stands;
+> `.venv/bin/python bridge_rollout.py --email <certbot contact> --nodes AT01` runs the
+> guide's steps on one node through the agent (needs agent 0.12.13), validates on the node
+> and from your machine, and `--all` rolls the fleet one node at a time. See the
+> docstring of `bridge_rollout.py`.
+
+> **Moving the agent port on existing nodes** (e.g. the fleet's 8443 → 8484 move):
+> push the current agent with **Update agent** (needs 0.12.10), then select the nodes
+> and use **Agent port**. Per node the agent opens the new port in the node firewall
+> (ufw, or iptables incl. `/etc/iptables/rules.v4|v6`, mirroring the rules of the old
+> port so a source restriction is kept) and listens on it *in addition*; only after the
+> orchestrator has reached the new port over mTLS is `agent.env` rewritten and the agent
+> restarted, and the registry is updated last. If the new port is unreachable (provider
+> firewall in front of the node), nothing changes. No re-enrollment is needed — the cert
+> SAN is the IP, not the port. The old port's firewall rule is left in place. Try one
+> node first. `MAESTRO_AGENT_FIREWALL=0` in `agent.env` stops the agent from touching the
+> firewall at all.
 
 **7. Add the node in the dashboard**
 
 Open `http://127.0.0.1:7766` → **Add node** → enter name (e.g. `AT01`), IP,
-port (default `8443`). Click **Refresh** or wait 30 s — the node goes green.
+port (default `8484`). Click **Refresh** or wait 30 s — the node goes green.
 
 **8. Switch to key-based SSH (disable password login)**
 
@@ -244,12 +263,12 @@ chmod 600 ~/.nym-maestro/pki/*.key ~/.nym-maestro/ssh/id_maestro
 ```
 
 You don't need to re-enroll anything. Agents trust your CA and the orchestrator
-cert's CN, not the host it runs on. Two exceptions: if you restricted port 8443 on
+cert's CN, not the host it runs on. Two exceptions: if you restricted port 8484 on
 the nodes to the Mac's public IP, allow the new host's IP first. And copy your
 `~/.ssh/config` `Host` block (step 8) too.
 
 **5. Firewall / SELinux**: nothing to change. The orchestrator binds to
-`127.0.0.1:7766` and only makes outbound connections (8443 to the agents, HTTPS to
+`127.0.0.1:7766` and only makes outbound connections (8484 to the agents, HTTPS to
 the Nyx/nym-api/RIPEstat endpoints), so firewalld's default zone is fine, and the
 files under `~` need no SELinux relabelling. If you want the dashboard from another
 machine, use an SSH tunnel (`ssh -L 7766:127.0.0.1:7766 <fedora-host>`) rather than
@@ -646,7 +665,7 @@ GET    /api/wallet/rewards-files           list per-withdrawal CSVs + totals
 GET    /api/wallet/rewards-file/{name}     download one dated withdrawal CSV
 ```
 
-### Agent (mTLS, port 8443, on each node)
+### Agent (mTLS, port 8484, on each node)
 
 ```
 GET    /v1/health
