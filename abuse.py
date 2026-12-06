@@ -10,8 +10,13 @@ Reply canon (all present in DEFAULT_TEMPLATE, keep them when editing):
   mere conduit · content never selected or modified (deliberate part of the
   legal strategy — the mere-conduit safe harbour requires it) · operated by
   Hermes Blockchain Ventures, fully compliant with German and EU law ·
-  no client data · no logs · tight exit policy (link) · rate limiting to
-  mitigate abuse · we take this seriously.
+  no client data · no logs · tight exit policy (link) · per-client controls,
+  each matching what the nodes actually enforce (agent EB_SCRIPT / NC_SCRIPT):
+  rate limiting (new TCP conns/s, DROP) · concurrency limit (simultaneous
+  high-port conns, TCP+UDP, DROP — the anti-BitTorrent measure) · destination
+  fan-out limit (TCP only, RST) · destination blocklist · we take this
+  seriously. Say "per-client", not "per-user": the rules key on the tunnel
+  address, nobody is identified. Re-check these claims when the rules change.
 
 The public notice page of the reported node is linked as {node_url}. It is
 always the plain http:// address: since the nym-bridge upgrade (Dec 2026) port
@@ -59,8 +64,23 @@ Regarding your report:
 - We keep no logs that would allow attribution of past connections.
 - We operate a tight exit policy ({exit_policy}) that blocks abuse-prone ports
   and services on this gateway.
-- We operate rate limiting on this gateway to mitigate abuse and automated
-  attacks.
+- Per-client connection rate limiting: the number of new TCP connections any
+  single client can open per second is capped; connections above that limit
+  are dropped.
+- Per-client concurrency limit: the number of simultaneous connections a
+  single client can hold to high ports is capped, for both TCP and UDP; new
+  connections beyond that limit are dropped. Ordinary use stays well below the
+  limit, whereas BitTorrent clients typically hold hundreds of parallel peer
+  connections — this measure specifically targets peer-to-peer file sharing.
+- Per-client destination limit: the number of new distinct TCP destinations a
+  single client can contact within a given time window is capped; connections
+  beyond that limit are actively rejected. This targets high-fan-out patterns
+  such as network scanning.
+- Destination blocking: we maintain a blocklist of destination addresses that
+  have been involved in abuse, applied to all of our exit gateways.
+
+These controls are centrally managed and rolled out to all of our gateways,
+and we continue to review and tighten them as new patterns emerge.
 
 We take abuse reports seriously — the measures above exist precisely to keep
 abuse through this exit as low as technically possible, and we review every

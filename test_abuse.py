@@ -107,8 +107,15 @@ for phrase in ("mere conduit", "do not select or modify the transmitted content"
                "two-hop dVPN", "at least two separate hops",
                "route is selected by the client",
                "typically run by different, unrelated parties",
-               "seriously", abuse.EXIT_POLICY_URL):
+               "seriously", abuse.EXIT_POLICY_URL,
+               "Per-client concurrency limit", "for both TCP and UDP",
+               "BitTorrent", "new distinct TCP destinations",
+               "Destination blocking"):
     check(f"canon point present: {phrase[:40]}", phrase in r_flat)
+# the fan-out limiter is TCP-only — the template must not claim UDP for it
+fanout = r_flat.split("Per-client destination limit", 1)[1].split("- Destination", 1)[0]
+check("fan-out claim is TCP-only", "UDP" not in fanout and "TCP" in fanout)
+check("no per-user wording", "per-user" not in r_flat.lower())
 r2 = abuse.render_reply(abuse.DEFAULT_TEMPLATE, "", "")
 check("missing addressee -> Dear Sir or Madam", r2.startswith("Dear Sir or Madam,"))
 check("missing case id -> visible placeholder", abuse.CASE_ID_PLACEHOLDER in r2)
