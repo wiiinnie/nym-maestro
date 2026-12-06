@@ -135,6 +135,36 @@ check("placeholder reply gets the id",
 noid = abuse.swap_case_id("a reply without any id", "GONE", "NEW-3")
 check("reply without id gets one prefixed", noid.startswith("Case ID: NEW-3"))
 
+# -- ip / node-url swap (reuse path; regression: HU02 draft kept OVH's IP) ----
+print("ip swap")
+prev = ("Thank you for forwarding notice X concerning 54.37.138.191.\n"
+        "54.37.138.191 is ours; 154.37.138.191 and 54.37.138.1910 are not.")
+s = abuse.swap_ip(prev, "54.37.138.191", "37.221.208.234")
+check("ip swapped incl. sentence-final", "concerning 37.221.208.234." in s
+      and s.count("37.221.208.234") == 2)
+check("ip swap is whole-token", "154.37.138.191" in s and "54.37.138.1910" in s)
+check("no new ip -> visible placeholder",
+      abuse.swap_ip("concerning 54.37.138.191.", "54.37.138.191", "")
+      == f"concerning {abuse.IP_PLACEHOLDER}.")
+check("same / unknown old ip -> unchanged",
+      abuse.swap_ip(prev, "54.37.138.191", "54.37.138.191") == prev
+      and abuse.swap_ip(prev, "", "1.2.3.4") == prev)
+check("v6 swap", abuse.swap_ip("ip 2001:db8::1, not 2001:db8::10", "2001:db8::1", "2001:db8::2")
+      == "ip 2001:db8::2, not 2001:db8::10")
+check("prior ips: ip column, bare ip in node_name, defanged, report",
+      abuse.prior_ips({"ip": "", "node_name": "54[.]37[.]136[.]162",
+                       "report_text": "IP: 198.51.100.7"})
+      == ["54.37.136.162", "198.51.100.7"])
+check("prior ips: node name alone yields none",
+      abuse.prior_ips({"node_name": "HU02", "ip": "", "report_text": ""}) == [])
+print("node-url swap")
+A, B = "http://nym-exit-FR01.example.org", "http://nym-exit-HU02.example.org"
+t = f"see {A} or {A}.\nnot {A}.sub.example or {A}x"
+u = abuse.swap_node_url(t, A, B)
+check("url swapped incl. sentence-final", u.startswith(f"see {B} or {B}.\n"))
+check("url swap is whole-url", f"{A}.sub.example" in u and f"{A}x" in u)
+check("unknown new url -> unchanged", abuse.swap_node_url(t, A, "") == t)
+
 # -- store: abuse_cases CRUD + config -----------------------------------------
 print("store")
 schema = (ROOT / "schema.sql").read_text()

@@ -1699,6 +1699,15 @@ def abuse_draft(body: AbuseDraftRequest, request: Request):
     if prior and prior.get("reply_text"):
         reply = abuse.swap_case_id(prior["reply_text"], prior.get("case_id", ""), case_id)
         reply = abuse.swap_salutation(reply, provider)
+        # the stored reply names ITS case's server — retarget to this report's
+        new_ip = matched_ip or (ips[0] if ips else "")
+        for old_ip in abuse.prior_ips(prior):
+            reply = abuse.swap_ip(reply, old_ip, new_ip)
+        prior_node = next((n for n in fleet.values()
+                           if prior.get("node_name") and n["name"] == prior["node_name"]), None)
+        if prior_node:
+            reply = abuse.swap_node_url(
+                reply, abuse.node_notice_url(prior_node.get("hostname")), node_url)
         source = f"reused reply of case {prior.get('case_id') or '#' + str(prior['id'])} ({complainant})"
     else:
         template = store.get_config(_ABUSE_TEMPLATE_KEY) or abuse.DEFAULT_TEMPLATE

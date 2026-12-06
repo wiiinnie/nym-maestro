@@ -222,3 +222,46 @@ def swap_case_id(reply: str, old_id: str, new_id: str) -> str:
     if CASE_ID_PLACEHOLDER in (reply or ""):
         return reply.replace(CASE_ID_PLACEHOLDER, new_id)
     return f"Case ID: {new_id}\n\n{reply or ''}"
+
+
+IP_PLACEHOLDER = "[IP]"
+
+
+def swap_ip(reply: str, old_ip: str, new_ip: str) -> str:
+    """Reuse path: the stored reply names the IP of ITS case — swap it for the
+    IP of the current report. Whole-token only (1.2.3.4 must not hit inside
+    11.2.3.45; a sentence-ending '.' still counts as a boundary). Without a new
+    IP the old one becomes a visible [IP] placeholder: a reply naming the wrong
+    server is worse than one that obviously needs filling in."""
+    reply = reply or ""
+    old_ip, new_ip = (old_ip or "").strip(), (new_ip or "").strip()
+    if not old_ip or old_ip == new_ip:
+        return reply
+    pat = re.compile(r"(?<![0-9A-Za-z.:])" + re.escape(old_ip)
+                     + r"(?![0-9A-Za-z:]|\.[0-9A-Za-z])")
+    return pat.sub(lambda _m: new_ip or IP_PLACEHOLDER, reply)
+
+
+def prior_ips(prior: dict) -> list:
+    """IPs that a stored case's reply may name: its `ip` column, an IP typed
+    into `node_name` (older saves stored the bare IP there and left `ip` empty)
+    and the IPs of its report. Defanged forms (1[.]2[.]3[.]4) count too."""
+    prior = prior or {}
+    found = []
+    for src in (prior.get("ip"), prior.get("node_name"), prior.get("report_text")):
+        for ip in extract_ips((src or "").replace("[.]", ".").replace("[:]", ":")):
+            if ip not in found:
+                found.append(ip)
+    return found
+
+
+def swap_node_url(reply: str, old_url: str, new_url: str) -> str:
+    """Reuse path: replace the previous node's notice-page URL with the current
+    node's. Whole-URL only (DE01 must not hit inside DE010). No-op unless both
+    are known — an unmatched node keeps the reply verbatim."""
+    reply = reply or ""
+    if not old_url or not new_url or old_url == new_url:
+        return reply
+    pat = re.compile(re.escape(old_url) + r"(?![0-9A-Za-z.\-])|"
+                     + re.escape(old_url) + r"(?=\.(?:\s|$))")
+    return pat.sub(lambda _m: new_url, reply)

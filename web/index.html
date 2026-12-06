@@ -5548,8 +5548,15 @@ async function abSave(){
       case_id: document.getElementById('ab-case').value.trim(),
       complainant,
       provider: document.getElementById('ab-provider').value.trim(),
-      node_name: document.getElementById('ab-node').value.split('·')[0].trim(),
-      ip: abIp,
+      // field is "NAME · IP", or just the IP when no node matched — never
+      // store a bare IP as node_name (the reuse path needs `ip` to retarget)
+      ...(() => {
+        const v = document.getElementById('ab-node').value;
+        const [name, ip] = v.includes('·') ? v.split('·').map(s => s.trim()) : [v.trim(), ''];
+        const nameIsIp = /^[0-9a-f.:\[\]]+$/i.test(name) && /[.:]/.test(name);
+        return nameIsIp ? {node_name: '', ip: ip || name.replace(/\[([.:])\]/g, '$1')}
+                        : {node_name: name, ip: ip || abIp};
+      })(),
       report_text: document.getElementById('ab-report').value,
       reply_text: reply,
       notes: '',
