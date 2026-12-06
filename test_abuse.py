@@ -165,6 +165,51 @@ check("url swapped incl. sentence-final", u.startswith(f"see {B} or {B}.\n"))
 check("url swap is whole-url", f"{A}.sub.example" in u and f"{A}x" in u)
 check("unknown new url -> unchanged", abuse.swap_node_url(t, A, "") == t)
 
+# -- measures refresh (every draft carries the current controls) ---------------
+print("measures refresh")
+OLD = """Dear OVH,
+
+Intro paragraph mentioning 54.37.138.191.
+
+To limit misuse of the service, the node enforces several layers of technical controls:
+
+- Restrictive exit policy: outbound traffic is limited by the NymVPN exit policy (https://x), which blocks ports.
+- Per-user connection rate limiting: the number of new connections any single user can open per second is capped; connections above that limit are dropped.
+- Per-user destination limit: recently deployed, for both TCP and UDP. BitTorrent swarming.
+- Destination blocking: we maintain a fleet-wide blocklist.
+
+These controls are centrally managed.
+
+For context, Paramount Global via Vobile.
+
+Kind regards
+"""
+new, found = abuse.refresh_measures(OLD)
+check("old control bullets found", found)
+check("current measures inserted verbatim", "\n".join(abuse.MEASURES) in new)
+check("old per-user / TCP+UDP fan-out claims gone",
+      "Per-user" not in new and "recently deployed, for both TCP and UDP" not in new)
+check("text around the bullets is word for word",
+      new.split("\n- ")[0] == OLD.split("\n- ")[0]
+      and new.split(abuse.MEASURES[-1], 1)[1] == OLD.split("fleet-wide blocklist.", 1)[1])
+check("idempotent", abuse.refresh_measures(new) == (new, True))
+tmpl_style = ("Regarding your report:\n\n- We are a mere conduit. We do not host\n"
+              "  or store content.\n- We keep no logs.\n- We operate a tight exit\n"
+              "  policy (x).\n- We operate rate limiting on this gateway.\n\nBye")
+t2, f2 = abuse.refresh_measures(tmpl_style)
+check("template-style: canon bullets kept, wrapped controls replaced",
+      f2 and "- We are a mere conduit. We do not host\n  or store content.\n- We keep no logs.\n" in t2
+      and "tight exit" not in t2 and "\n".join(abuse.MEASURES) + "\n\nBye" in t2)
+check("no control bullets -> found=False, text unchanged",
+      abuse.refresh_measures("Dear X,\n\n- We keep no logs.\n") == ("Dear X,\n\n- We keep no logs.\n", False))
+check("default template already carries exactly MEASURES",
+      abuse.refresh_measures(abuse.DEFAULT_TEMPLATE)[0] == abuse.DEFAULT_TEMPLATE)
+prior24 = Path(sys.argv[1]).read_text() if len(sys.argv) > 1 else ""
+if prior24:
+    n24, f24 = abuse.refresh_measures(prior24)
+    check("real stored reply refreshed", f24 and "concurrency limit" in n24
+          and "Per-user" not in n24 and "For context, and with respect" in n24)
+
 # -- store: abuse_cases CRUD + config -----------------------------------------
 print("store")
 schema = (ROOT / "schema.sql").read_text()

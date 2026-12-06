@@ -10,7 +10,9 @@ Reply canon (all present in DEFAULT_TEMPLATE, keep them when editing):
   mere conduit · content never selected or modified (deliberate part of the
   legal strategy — the mere-conduit safe harbour requires it) · operated by
   Hermes Blockchain Ventures, fully compliant with German and EU law ·
-  no client data · no logs · tight exit policy (link) · per-client controls,
+  no client data · no logs · tight exit policy (link) · per-client controls
+  (single source: MEASURES — refresh_measures() puts them into EVERY draft,
+  reused replies included; a stored reply without control bullets is not reused),
   each matching what the nodes actually enforce (agent EB_SCRIPT / NC_SCRIPT):
   rate limiting (new TCP conns/s, DROP) · concurrency limit (simultaneous
   high-port conns, TCP+UDP, DROP — the anti-BitTorrent measure) · destination
@@ -27,6 +29,32 @@ import ipaddress
 import re
 
 EXIT_POLICY_URL = "https://nymtech.net/.wellknown/network-requester/exit-policy.txt"
+
+# The technical controls a reply claims — ONE source for every draft. Each bullet
+# must match what the nodes actually enforce (agent EB_SCRIPT / NC_SCRIPT, check
+# fleet state before changing wording). refresh_measures() puts exactly this list
+# into every draft, reused replies included, so a change here reaches all future
+# replies without re-saving cases.
+MEASURES = [
+    "- Restrictive exit policy: outbound traffic is limited by the NymVPN exit "
+    f"policy ({EXIT_POLICY_URL}), which blocks a large set of ports and "
+    "destinations commonly associated with abuse.",
+    "- Per-client connection rate limiting: the number of new TCP connections any "
+    "single client can open per second is capped; connections above that limit "
+    "are dropped.",
+    "- Per-client concurrency limit: deployed across all of our exit nodes, this "
+    "caps the number of simultaneous connections a single client can hold to high "
+    "ports, for both TCP and UDP; new connections beyond that limit are dropped. "
+    "Ordinary use stays well below the limit, whereas BitTorrent clients typically "
+    "hold hundreds of parallel peer connections — this measure specifically "
+    "targets peer-to-peer file sharing.",
+    "- Per-client destination limit: this caps how many new distinct TCP "
+    "destinations a single client can contact within a given time window; "
+    "connections beyond that limit are actively rejected. It targets high-fan-out "
+    "patterns such as network scanning.",
+    "- Destination blocking: we maintain a fleet-wide blocklist of destination "
+    "addresses that have been involved in abuse, which is applied to all exit nodes.",
+]
 
 # Placeholders are literal {case_id} / {ip} tokens replaced by render_reply()
 # (plain str.replace, NOT str.format — the template may contain braces).
@@ -62,22 +90,7 @@ Regarding your report:
   preceding hop, never the originating user; it is therefore technically
   impossible for us to identify the source of a connection.
 - We keep no logs that would allow attribution of past connections.
-- We operate a tight exit policy ({exit_policy}) that blocks abuse-prone ports
-  and services on this gateway.
-- Per-client connection rate limiting: the number of new TCP connections any
-  single client can open per second is capped; connections above that limit
-  are dropped.
-- Per-client concurrency limit: the number of simultaneous connections a
-  single client can hold to high ports is capped, for both TCP and UDP; new
-  connections beyond that limit are dropped. Ordinary use stays well below the
-  limit, whereas BitTorrent clients typically hold hundreds of parallel peer
-  connections — this measure specifically targets peer-to-peer file sharing.
-- Per-client destination limit: the number of new distinct TCP destinations a
-  single client can contact within a given time window is capped; connections
-  beyond that limit are actively rejected. This targets high-fan-out patterns
-  such as network scanning.
-- Destination blocking: we maintain a blocklist of destination addresses that
-  have been involved in abuse, applied to all of our exit gateways.
+{measures}
 
 These controls are centrally managed and rolled out to all of our gateways,
 and we continue to review and tighten them as new patterns emerge.
@@ -89,7 +102,7 @@ report we receive.
 Please keep Case ID {case_id} in the subject line of any further correspondence.
 
 Kind regards,
-""".replace("{exit_policy}", EXIT_POLICY_URL)
+""".replace("{measures}", "\n".join(MEASURES))
 
 CASE_ID_PLACEHOLDER = "[CASE-ID]"
 
@@ -253,6 +266,47 @@ def prior_ips(prior: dict) -> list:
             if ip not in found:
                 found.append(ip)
     return found
+
+
+# A bullet is a technical-control claim if it names one of these. Other bullets
+# (mere conduit, no client data, no logs) are never touched.
+_MEASURE_KEYS = ("exit policy", "rate limit", "rate-limit", "concurrency",
+                 "destination limit", "destination blocking", "blocklist",
+                 "fan-out limit", "connection limit")
+_BULLET_RE = re.compile(r"^[ \t]*[-*•][ \t]+")
+
+
+def _split_bullets(lines: list) -> list:
+    """Group lines into ('bullet', [lines]) / ('text', [line]) runs; indented
+    non-empty lines right after a bullet continue it (template wrapping)."""
+    out = []
+    for ln in lines:
+        if _BULLET_RE.match(ln):
+            out.append(["bullet", [ln]])
+        elif (out and out[-1][0] == "bullet" and ln.strip()
+              and ln[:1] in (" ", "\t")):
+            out[-1][1].append(ln)
+        else:
+            out.append(["text", [ln]])
+    return out
+
+
+def refresh_measures(reply: str) -> tuple:
+    """Replace every technical-control bullet in a reply with the current
+    MEASURES, at the position of the first one; everything else stays word for
+    word. Returns (reply, found) — found=False means the reply has no control
+    bullets at all and the caller must not send it as is."""
+    parts = _split_bullets((reply or "").split("\n"))
+    out, inserted = [], False
+    for kind, lines in parts:
+        flat = " ".join(" ".join(lines).lower().split())   # wrapped bullets too
+        is_measure = kind == "bullet" and any(k in flat for k in _MEASURE_KEYS)
+        if not is_measure:
+            out.extend(lines)
+        elif not inserted:
+            out.extend(MEASURES)
+            inserted = True
+    return "\n".join(out), inserted
 
 
 def swap_node_url(reply: str, old_url: str, new_url: str) -> str:

@@ -1696,11 +1696,12 @@ def abuse_draft(body: AbuseDraftRequest, request: Request):
     provider = (body.provider.strip()
                 or abuse.guess_provider(text, store.abuse_distinct("provider"))
                 or (prior or {}).get("provider", ""))
+    new_ip = matched_ip or (ips[0] if ips else "")
+    reply, reused = "", False
     if prior and prior.get("reply_text"):
         reply = abuse.swap_case_id(prior["reply_text"], prior.get("case_id", ""), case_id)
         reply = abuse.swap_salutation(reply, provider)
         # the stored reply names ITS case's server — retarget to this report's
-        new_ip = matched_ip or (ips[0] if ips else "")
         for old_ip in abuse.prior_ips(prior):
             reply = abuse.swap_ip(reply, old_ip, new_ip)
         prior_node = next((n for n in fleet.values()
@@ -1708,20 +1709,32 @@ def abuse_draft(body: AbuseDraftRequest, request: Request):
         if prior_node:
             reply = abuse.swap_node_url(
                 reply, abuse.node_notice_url(prior_node.get("hostname")), node_url)
-        source = f"reused reply of case {prior.get('case_id') or '#' + str(prior['id'])} ({complainant})"
+        # the technical controls always come from abuse.MEASURES, never from the
+        # stored reply — a reply without control bullets is not reused at all
+        reply, reused = abuse.refresh_measures(reply)
+    prior_label = (prior.get("case_id") or "#" + str(prior["id"])) if prior else ""
+    if reused:
+        source = f"reused reply of case {prior_label} ({complainant}), current measures"
     else:
         template = store.get_config(_ABUSE_TEMPLATE_KEY) or abuse.DEFAULT_TEMPLATE
-        reply = abuse.render_reply(template, case_id,
-                                   matched_ip or (ips[0] if ips else ""),
+        reply = abuse.render_reply(template, case_id, new_ip,
                                    addressee=provider, node_url=node_url)
-        source = "generated from template (no prior case for this complainant)" \
-            if complainant else "generated from template"
+        reply, has_measures = abuse.refresh_measures(reply)
+        if prior and prior.get("reply_text"):
+            source = (f"generated from template (reply of case {prior_label} "
+                      "lists no technical measures)")
+        elif complainant:
+            source = "generated from template (no prior case for this complainant)"
+        else:
+            source = "generated from template"
+        if not has_measures:
+            source += " — WARNING: template lists no technical measures"
     return {"case_id": case_id, "ips": ips, "node_name": node_name,
             "node_url": node_url,
             "ip": matched_ip or (ips[0] if ips else ""),
             "complainant": complainant, "provider": provider,
             "reply": reply, "source": source,
-            "prior_id": prior["id"] if prior else None}
+            "prior_id": prior["id"] if reused else None}
 
 
 @app.get("/api/abuse/cases")
