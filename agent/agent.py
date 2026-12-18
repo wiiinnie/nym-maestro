@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.12.15"
+AGENT_VERSION = "0.12.16"
 
 try:
     with open(os.path.abspath(__file__), "rb") as _sf:
@@ -943,6 +943,36 @@ def _binary_from_execstart(cmd):
     return toks[0].lstrip("-@+!")
 
 
+def _ntm_guard_port(log, when):
+    """Make sure INPUT has an ACCEPT rule for the agent port around an NTM run.
+
+    NTM ends with `-P INPUT DROP` and its port list does not contain the agent
+    port. A node that was only reachable because INPUT's policy was ACCEPT (no
+    saved rule, rebooted) is cut off from the orchestrator by that. An existing
+    rule — also a source-restricted one — is left as it is. Returns an error
+    string, or None."""
+    if not PM_FIREWALL or not shutil.which("iptables"):
+        return None
+    if when == "before" and shutil.which("ufw") \
+            and "Status: active" in _run(["ufw", "status"], timeout=20)[1]:
+        # NTM migrates ufw's own rules, source restrictions included; a generic
+        # rule now would widen them. The check after the run covers the rest.
+        return None
+    rc, out, _ = _run(["iptables", "-S", "INPUT"], timeout=15)
+    if rc != 0:
+        return "cannot read iptables INPUT to protect the agent port"
+    pat = _pm_dport_re(PORT)
+    if any(l.startswith("-A INPUT ") and l.rstrip().endswith("-j ACCEPT") and pat.search(l)
+           for l in out.splitlines()):
+        return None
+    rc, _, err = _run(["iptables", "-I", "INPUT", "1", "-p", "tcp", "-m", "tcp",
+                       "--dport", str(PORT), "-j", "ACCEPT"], timeout=15)
+    if rc != 0:
+        return f"could not open the agent port {PORT}: {(err or '').strip()[:200]}"
+    log.append(f"added an INPUT ACCEPT rule for the agent port {PORT} ({when} NTM)")
+    return None
+
+
 def act_upgrade(params):
     """Swap the nym-node binary the unit runs, optionally re-pull/run NTM and restart.
 
@@ -1078,11 +1108,24 @@ def act_upgrade(params):
                     argv = [ntm_path] + (shlex.split(args) if isinstance(args, str) else list(args))
                 except ValueError:
                     argv = [ntm_path]
-                rc2, out2, _ = _run(argv, timeout=180, merge=True)
-                combined = (out2 or "").strip()
-                ntm_result = {"ok": rc2 == 0, "exit_code": rc2, "path": ntm_path,
-                              "command": " ".join(argv), "output": combined}
-                log.append(f"ran NTM ({' '.join(argv)}) -> exit {rc2}")
+                guard = _ntm_guard_port(log, "before")
+                if guard:
+                    ntm_result = {"ok": False, "path": ntm_path, "error": f"NTM not run: {guard}"}
+                    log.append(ntm_result["error"])
+                else:
+                    rc2, out2, _ = _run(argv, timeout=180, merge=True)
+                    combined = (out2 or "").strip()
+                    ntm_result = {"ok": rc2 == 0, "exit_code": rc2, "path": ntm_path,
+                                  "command": " ".join(argv), "output": combined}
+                    log.append(f"ran NTM ({' '.join(argv)}) -> exit {rc2}")
+                    # also after a failed or timed-out run: it may have set DROP already
+                    guard = _ntm_guard_port(log, "after")
+                    if guard:
+                        ntm_result.update(ok=False, error=f"after NTM: {guard}")
+                        log.append(ntm_result["error"])
+                    fw = act_agent_port_persist({})["firewall"]
+                    ntm_result["firewall"] = fw
+                    log.extend(f"WARNING: {w}" for w in fw["warnings"])
 
     restarted, active = False, None
     if params.get("restart"):

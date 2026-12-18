@@ -242,6 +242,96 @@ check("NTM-only leaves binary fields empty and logs the skip",
       _u.get("binary") is None and _u.get("new_version") is None
       and "binary swap skipped" in _u.get("output", ""))
 
+# --- act_upgrade: NTM must never lock the orchestrator out of the agent port ---
+# NTM ends with `-P INPUT DROP` and does not know the agent port (FI01/FI02,
+# 2026-12-17). Fake iptables: an ordered INPUT chain + policy.
+import shutil as _sh  # noqa: E402
+import tempfile as _tf  # noqa: E402
+
+_g_saved = (agent._run, agent._download, agent.shutil.which, agent.PM_RULES_FILES,
+            agent.CERTDIR, agent.PM_FIREWALL, agent.PORT)
+_g_dir = _tf.mkdtemp()
+_TRUE = _sh.which("true")
+_g_rule = "-A INPUT -p tcp -m tcp --dport 8484 -j ACCEPT"
+
+
+def _ntm_case(rules=(), policy="ACCEPT", ufw=False, read_fails=False, ntm_rc=0,
+              ntm_drops_rule=False, insert_fails=False):
+    fw = {"policy": policy, "rules": list(rules), "ran": False, "at_ntm": None}
+    boot = Path(_g_dir) / "rules.v4"
+    boot.write_text("*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -i lo -j ACCEPT\nCOMMIT\n")
+
+    def run(cmd, timeout=6, merge=False):
+        if cmd[0] == "ufw":
+            return 0, "Status: active" if ufw and not fw["ran"] else "Status: inactive", ""
+        if cmd[:3] == ["iptables", "-S", "INPUT"]:
+            if read_fails:
+                return 1, "", "nope"
+            return 0, "\n".join([f"-P INPUT {fw['policy']}"] + fw["rules"]), ""
+        if cmd[:3] == ["iptables", "-I", "INPUT"]:
+            if insert_fails:
+                return 1, "", "locked"
+            fw["rules"].insert(int(cmd[3]) - 1, "-A INPUT " + " ".join(cmd[4:]))
+            return 0, "", ""
+        if cmd[0].endswith("network_tunnel_manager.sh"):
+            fw.update(ran=True, policy="DROP", at_ntm=list(fw["rules"]))
+            if ntm_drops_rule:
+                fw["rules"] = [r for r in fw["rules"] if "8484" not in r]
+            return ntm_rc, "ntm output", ""
+        return 0, "", ""
+
+    agent._run = run
+    res = agent.act_upgrade({"ntm": {"url": "https://example.invalid/ntm.sh", "args": "x"}})
+    return res, fw, boot.read_text()
+
+
+try:
+    agent._download = lambda url, path, timeout=60: Path(path).write_text("#!/bin/bash\n")
+    # `true` stands in for iptables-restore --test
+    agent.shutil.which = lambda n: (_TRUE if n == "iptables-restore"
+                                    else f"/x/{n}" if n in ("iptables", "ufw") else None)
+    agent.PM_RULES_FILES = (("iptables", str(Path(_g_dir) / "rules.v4")),)
+    agent.CERTDIR, agent.PM_FIREWALL, agent.PORT = _g_dir, True, 8484
+
+    _r, _fw, _boot = _ntm_case()
+    check("NTM: missing agent-port rule is added BEFORE NTM sets DROP",
+          _r["ok"] and _g_rule in _fw["at_ntm"] and _fw["policy"] == "DROP")
+    check("NTM: the rule is saved to the boot rules, rest untouched",
+          _g_rule in _boot and "-A INPUT -i lo -j ACCEPT" in _boot
+          and _r["ntm"]["firewall"]["persisted"] is True)
+    check("NTM: the added rule is reported", "agent port 8484 (before NTM)" in _r["output"])
+    _src = "-A INPUT -s 192.0.2.1/32 -p tcp -m tcp --dport 8484 -j ACCEPT"
+    _r, _fw, _boot = _ntm_case(rules=[_src])
+    check("NTM: an existing source-restricted rule is not widened",
+          _r["ok"] and _fw["rules"] == [_src] and _g_rule not in _boot)
+    _r, _fw, _ = _ntm_case(rules=["-A INPUT -p tcp -m tcp --dport 8484 -j DROP",
+                                  "-A INPUT -p tcp -m tcp --dport 8484:8490 -j ACCEPT"])
+    check("NTM: a DROP rule or port range does not count as the agent rule",
+          _fw["rules"][0] == _g_rule)
+    _r, _fw, _boot = _ntm_case(ntm_drops_rule=True)
+    check("NTM: a rule lost during the run is restored and saved",
+          _g_rule in _fw["rules"] and _g_rule in _boot and "(after NTM)" in _r["output"])
+    _r, _fw, _ = _ntm_case(ntm_rc=1, ntm_drops_rule=True)
+    check("NTM: a failing run still ends with the port open",
+          _r["ok"] is False and _g_rule in _fw["rules"])
+    _r, _fw, _ = _ntm_case(ufw=True)
+    check("NTM: with ufw active nothing is added before, but it is after",
+          _fw["at_ntm"] == [] and _g_rule in _fw["rules"])
+    _r, _fw, _ = _ntm_case(read_fails=True)
+    check("NTM: not run when INPUT cannot be read",
+          _r["ok"] is False and not _fw["ran"] and "NTM not run" in _r["error"])
+    _r, _fw, _ = _ntm_case(insert_fails=True)
+    check("NTM: not run when the port cannot be opened",
+          _r["ok"] is False and not _fw["ran"] and "8484" in _r["error"])
+    agent.PM_FIREWALL = False
+    _r, _fw, _ = _ntm_case()
+    check("NTM: MAESTRO_AGENT_FIREWALL=0 leaves the firewall alone",
+          _r["ok"] and _fw["rules"] == [])
+finally:
+    (agent._run, agent._download, agent.shutil.which, agent.PM_RULES_FILES,
+     agent.CERTDIR, agent.PM_FIREWALL, agent.PORT) = _g_saved
+    _sh.rmtree(_g_dir, ignore_errors=True)
+
 # --- _restart_service / _stop_service: queue-and-poll over slow shutdown ---
 # nym-node can take >40s to stop (sqlite pool guard + force-shutdown +
 # TimeoutStopSec), so restarts are queued with --no-block and polled. Fake
