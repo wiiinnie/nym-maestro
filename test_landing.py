@@ -617,6 +617,57 @@ check("a failed status load is not rendered as 'no master'",
 check("the symlink skip reason is explained in the UI",
       "index.html is a symlink" in _ui)
 
+print("\n=== agent: IP-access copy (/var/www/nym-ip, Nym TLS upgrade) ===")
+
+_saved_root = agent.WEBROOT
+WEB2 = tempfile.mkdtemp()
+agent.WEBROOT = WEB2
+os.makedirs(os.path.join(WEB2, HOST))
+PAGE2 = os.path.join(WEB2, HOST, "index.html")
+with open(PAGE2, "w") as f:
+    f.write(PAGE_HTML)
+IPDIR = os.path.join(WEB2, "nym-ip")
+IPPAGE = os.path.join(IPDIR, "index.html")
+_sha = lambda t: hashlib.sha256(t.encode()).hexdigest()  # noqa: E731
+
+r = deploy(content=NEXT_HTML, sha256=_sha(NEXT_HTML))
+check("without /var/www/nym-ip nothing is created there",
+      r["ok"] is True and r.get("ip_copy") == "absent" and not os.path.exists(IPDIR))
+os.makedirs(IPDIR)
+with open(IPPAGE, "w") as f:
+    f.write("<html>Nym stock page</html>")
+r = deploy(content=NEXT_HTML, sha256=_sha(NEXT_HTML))
+check("an already-current page still brings a stale IP copy up to date",
+      r["ok"] is True and r.get("ip_copy") == "updated" and r.get("skipped") is False
+      and open(IPPAGE).read() == NEXT_HTML)
+check("_landing_ip_copy_ok sees the copies match", agent._landing_ip_copy_ok(HOST) is True)
+r = deploy(content=NEXT_HTML, sha256=_sha(NEXT_HTML))
+check("both current: skipped, ip_copy current",
+      r["ok"] is True and r.get("skipped") is True and r.get("ip_copy") == "current")
+r = deploy(content=PAGE_HTML, sha256=_sha(PAGE_HTML))
+check("a new page goes to both web roots",
+      r["ok"] is True and r.get("ip_copy") == "updated" and open(IPPAGE).read() == PAGE_HTML
+      and open(PAGE2).read() == PAGE_HTML)
+st = agent.act_landing_status({"hostname": HOST})
+check("status reports the IP copy as identical", (st.get("ip_copy") or {}).get("same") is True)
+rv = agent.act_landing_revert({"hostname": HOST})
+check("revert updates the IP copy too",
+      rv["ok"] is True and rv.get("ip_copy") == "updated" and open(IPPAGE).read() == NEXT_HTML)
+with open(IPPAGE, "w") as f:
+    f.write("edited by hand")
+check("_landing_ip_copy_ok notices a diverged copy", agent._landing_ip_copy_ok(HOST) is False)
+os.unlink(IPPAGE)
+SECRET = os.path.join(WEB2, "secret.txt")
+with open(SECRET, "w") as f:
+    f.write("do not overwrite")
+os.symlink(SECRET, IPPAGE)
+r = deploy(content=PAGE_HTML, sha256=_sha(PAGE_HTML))
+check("a symlinked IP copy is not written through",
+      r.get("ip_copy") == "symlink" and open(SECRET).read() == "do not overwrite")
+check("no IP-copy check without a hostname", agent._landing_ip_copy_ok(None) is None)
+agent.WEBROOT = _saved_root
+shutil.rmtree(WEB2, ignore_errors=True)
+
 shutil.rmtree(WEB, ignore_errors=True)
 print(f"\n{ok} passed, {fail} failed")
 raise SystemExit(1 if fail else 0)

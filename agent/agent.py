@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.12.16"
+AGENT_VERSION = "0.12.18"
 
 try:
     with open(os.path.abspath(__file__), "rb") as _sf:
@@ -704,6 +704,7 @@ def build_status():
         "throughput_dir": read_throughput_dir(),
         "disk": read_disk(),
         "os": read_os(),
+        "tls": read_tls(),
     }
 
 
@@ -3366,6 +3367,49 @@ def _landing_write(path, text):
     _landing_restore_context(path)
 
 
+def _landing_ip_path():
+    d = os.path.join(WEBROOT, IP_WEBROOT_NAME)
+    return d, os.path.join(d, "index.html")
+
+
+def _landing_ip_copy_ok(host):
+    """None when there is no IP-access copy (or no hostname to compare with),
+    else whether it is byte-identical to the hostname page."""
+    if not host:
+        return None
+    _, ipath = _landing_ip_path()
+    if not os.path.isfile(ipath):
+        return None
+    try:
+        return _sha256_file(ipath) == _sha256_file(os.path.join(WEBROOT, host, "index.html"))
+    except Exception:
+        return False
+
+
+def _landing_sync_ip_copy(text, log):
+    """Mirror the page into /var/www/nym-ip, the default-server webroot of Nym's
+    TLS-upgrade nginx script (served for http://<ip>/ until the IP certificate
+    exists). Only when that webroot exists: never created, never written
+    through a symlink. -> absent | current | updated | symlink | error"""
+    d, ipath = _landing_ip_path()
+    if not os.path.isdir(d):
+        return "absent"
+    if os.path.islink(d) or os.path.islink(ipath):
+        log.append(f"{ipath} is a symlink — IP-access copy not touched")
+        return "symlink"
+    want = hashlib.sha256(text.encode()).hexdigest()
+    try:
+        if os.path.isfile(ipath) and _sha256_file(ipath) == want:
+            return "current"
+        _landing_write(ipath, text)
+        ok = _sha256_file(ipath) == want
+    except Exception as e:
+        log.append(f"could not update the IP-access copy {ipath}: {e}")
+        return "error"
+    log.append(("updated the IP-access copy " if ok else "IP-access copy NOT verified: ") + ipath)
+    return "updated" if ok else "error"
+
+
 def act_landing_status(params):
     """Report what this node currently serves, without changing anything."""
     d, path, err = _landing_path(params)
@@ -3381,6 +3425,11 @@ def act_landing_status(params):
         res.update(info)
     else:
         res["note"] = "webroot exists but index.html is missing"
+    _, ipath = _landing_ip_path()
+    if os.path.isfile(ipath) and not os.path.islink(ipath):
+        with contextlib.suppress(Exception):
+            sha = _sha256_file(ipath)
+            res["ip_copy"] = {"path": ipath, "sha256": sha, "same": sha == res.get("sha256")}
     return res
 
 
@@ -3447,9 +3496,14 @@ def act_landing_deploy(params):
     # exactly the kind of change that most needs to reach the fleet.
     if before and before.get("sha256") == actual and not params.get("force"):
         log.append("already serving this exact file; nothing to do")
-        return {"ok": True, "skipped": True, "reason": "already-current", "path": path,
-                "version": version, "sha256": actual, "verified": True,
-                "output": "\n".join(log)}
+        ip_copy = _landing_sync_ip_copy(content, log)
+        res = {"ok": ip_copy != "error", "skipped": ip_copy != "updated",
+               "reason": "already-current", "path": path,
+               "version": version, "sha256": actual, "verified": True, "ip_copy": ip_copy,
+               "output": "\n".join(log)}
+        if ip_copy == "error":
+            res["error"] = "the IP-access copy of the page could not be updated"
+        return res
 
     backup = None
     if before:
@@ -3475,8 +3529,13 @@ def act_landing_deploy(params):
     verified = after.get("sha256") == actual and after.get("version") == version
     log.append(("wrote " if before else "created ") + path +
                (" · verified on disk" if verified else " · VERIFICATION FAILED"))
+    ip_copy = _landing_sync_ip_copy(content, log) if verified else None
+    error = None if verified else "page written but post-write verification failed"
+    if ip_copy == "error":
+        error = "page written, but the IP-access copy could not be updated"
     return {
-        "ok": verified,
+        "ok": verified and ip_copy != "error",
+        "ip_copy": ip_copy,
         "path": path,
         "version": version,
         "sha256": actual,
@@ -3485,7 +3544,7 @@ def act_landing_deploy(params):
         "created": before is None,
         "previous_version": (before or {}).get("version"),
         "output": "\n".join(log),
-        "error": None if verified else "page written but post-write verification failed",
+        "error": error,
     }
 
 
@@ -3563,11 +3622,14 @@ def act_landing_revert(params):
     want_marker = None if pick["version"] == "unversioned" else pick["version"]
     ok = after.get("version") == want_marker
     log.append("restored " + path + (" · verified on disk" if ok else " · VERIFICATION FAILED"))
-    return {"ok": ok, "path": path, "version": after.get("version"),
+    ip_copy = _landing_sync_ip_copy(text, log) if ok else None
+    error = None if ok else "restored page does not carry the expected version"
+    if ip_copy == "error":
+        error = "page restored, but the IP-access copy could not be updated"
+    return {"ok": ok and ip_copy != "error", "path": path, "version": after.get("version"),
             "restored": pick["version"], "sha256": after.get("sha256"),
-            "reverted_from": (current or {}).get("version"),
-            "verified": ok, "output": "\n".join(log),
-            "error": None if ok else "restored page does not carry the expected version"}
+            "reverted_from": (current or {}).get("version"), "ip_copy": ip_copy,
+            "verified": ok, "output": "\n".join(log), "error": error}
 
 
 # --- distro / OS upgrade ----------------------------------------------------
@@ -4635,10 +4697,174 @@ def act_agent_port_abort(params):
             "stopped": stopped, "trial_port": port}
 
 
+# --- TLS: IP address certificate (lego), hostname certificate, WSS announcement --
+# Nym's "Gateway TLS Upgrade" (setup-nginx-proxy-wss.sh from mid-December 2026):
+# every gateway gets a short-lived Let's Encrypt certificate for its IP address
+# (lego, renewed by lego-renew.timer), the hostname certificate moves to P-384,
+# and nym-node announces wss://<ip>:9001. The certificates are read here for the
+# status poll (dashboard expiry warning) and the bridge/TLS checks.
+LEGO_IP_CERT = os.environ.get("MAESTRO_LEGO_IP_CERT", "/var/lib/lego/certificates/nym-ip.crt")
+LE_LIVE_DIR = os.environ.get("MAESTRO_LE_LIVE_DIR", "/etc/letsencrypt/live")
+IP_WEBROOT_NAME = "nym-ip"          # /var/www/nym-ip: the script's default-server webroot
+WSS_PORT = 9001
+_MONTHS = {m: i for i, m in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
+_CERT_CACHE = {}
+_TIMER_CACHE = {"at": 0.0, "active": None}
+
+
+def _canon_ip(a):
+    try:
+        return str(ipaddress.ip_address(str(a).strip().strip("[]")))
+    except ValueError:
+        return None
+
+
+def parse_x509_text(text):
+    """`openssl x509 -noout -text` -> {not_after (epoch), ips, dns, key}.
+    key is "RSA" or the curve name (secp384r1, prime256v1). Locale-independent:
+    the month is parsed by hand, openssl always prints English names."""
+    out = {"not_after": None, "ips": [], "dns": [], "key": None}
+    m = re.search(r"Not After\s*:\s*(\w{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+(\d{4})", text or "")
+    if m and m.group(1) in _MONTHS:
+        import calendar
+        out["not_after"] = calendar.timegm((int(m.group(6)), _MONTHS[m.group(1)], int(m.group(2)),
+                                            int(m.group(3)), int(m.group(4)), int(m.group(5)), 0, 0, 0))
+    m = re.search(r"X509v3 Subject Alternative Name:[^\n]*\n\s*([^\n]+)", text or "")
+    if m:
+        for item in m.group(1).split(","):
+            kind, _, val = item.strip().partition(":")
+            if kind == "IP Address":
+                ip = _canon_ip(val)
+                if ip:
+                    out["ips"].append(ip)
+            elif kind == "DNS" and val:
+                out["dns"].append(val.strip())
+    if "rsaEncryption" in (text or ""):
+        out["key"] = "RSA"
+    else:
+        m = re.search(r"ASN1 OID:\s*(\S+)", text or "")
+        if m:
+            out["key"] = m.group(1)
+    return out
+
+
+def _cert_info(path):
+    """Parsed certificate at path, cached on (mtime, size). None if missing."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (st.st_mtime, st.st_size)
+    hit = _CERT_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    rc, out, _ = _run(["openssl", "x509", "-in", path, "-noout", "-text"], timeout=10)
+    info = parse_x509_text(out) if rc == 0 else None
+    _CERT_CACHE[path] = (key, info)
+    return info
+
+
+def _lego_timer_active():
+    if time.time() - _TIMER_CACHE["at"] > 300:
+        rc, out, _ = _run(["systemctl", "is-active", "lego-renew.timer"], timeout=5)
+        _TIMER_CACHE.update(at=time.time(), active=(out or "").strip() == "active")
+    return _TIMER_CACHE["active"]
+
+
+def read_tls():
+    """Certificates for the status poll; None where nothing is there to report
+    (no openssl, no certificates). Expiry is judged by the orchestrator."""
+    if not shutil.which("openssl"):
+        return None
+    ip = _cert_info(LEGO_IP_CERT)
+    hosts = []
+    with contextlib.suppress(Exception):
+        for name in sorted(os.listdir(LE_LIVE_DIR)):
+            info = _cert_info(os.path.join(LE_LIVE_DIR, name, "cert.pem"))
+            if info:
+                hosts.append({"name": name, "not_after": info["not_after"], "key": info["key"]})
+    if ip is None and not hosts:
+        return None
+    return {"ip_cert": ip, "host_certs": hosts,
+            "lego_timer": _lego_timer_active() if ip else None}
+
+
+def read_announcement():
+    """What the running nym-node announces: WSS port and public IPs, from its
+    local API. None if the API does not answer."""
+    base = f"http://127.0.0.1:{NYM_PORT}/api/v1"
+    try:
+        ws = _get_json(base + "/gateway/client-interfaces/mixnet-websockets", timeout=4)
+        hi = _get_json(base + "/host-information", timeout=4)
+    except Exception:
+        return None
+    data = hi.get("data", hi) if isinstance(hi, dict) else {}
+    ips = [c for c in (_canon_ip(a) for a in (data.get("ip_address") or [])) if c]
+    return {"wss_port": (ws or {}).get("wss_port"), "ips": sorted(ips)}
+
+
+def nym_config_public_ips(text):
+    """[host] public_ips from a nym-node config.toml, canonical form. None if
+    the key is missing. tomllib where available, else the same line scan the
+    upstream script uses."""
+    try:
+        import tomllib
+        data = tomllib.loads(text or "")
+        vals = (data.get("host") or {}).get("public_ips")
+        if vals is None:
+            return None
+        return [c for c in (_canon_ip(v) for v in vals) if c]
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    m = re.search(r"^public_ips\s*=\s*\[(.*?)\]", text or "", re.M | re.S)
+    if not m:
+        return None
+    return [c for c in (_canon_ip(v) for v in re.findall(r"['\"]([0-9A-Fa-f.:]+)['\"]", m.group(1))) if c]
+
+
+def tls_expectations(tls, ann, hostname=None, ip_copy_ok=None, now=None):
+    """The TLS upgrade as checks: {name, ok, gate, detail}."""
+    now = time.time() if now is None else now
+    checks = []
+
+    def add(name, ok, detail="", gate=True):
+        checks.append({"name": name, "ok": bool(ok), "gate": gate, "detail": "" if ok else detail})
+
+    ipc = (tls or {}).get("ip_cert")
+    add("IP address certificate (lego) present", ipc,
+        "no " + LEGO_IP_CERT + " — run the nginx step" if tls is not None else "openssl not found")
+    if ipc:
+        left = (ipc.get("not_after") or 0) - now
+        add("IP address certificate valid for more than a day", left > 86400,
+            f"expires in {left / 3600:.0f} h — is lego-renew.timer renewing it?")
+        if ann is not None:
+            missing = [a for a in ann.get("ips") or [] if a not in ipc.get("ips", [])]
+            add("IP address certificate covers every announced address", not missing,
+                "not covered: " + ", ".join(missing))
+        add("lego-renew.timer active", tls.get("lego_timer") is True,
+            "the IP address certificate lives ~6 days; without the timer clients lose wss:// within days")
+    if hostname:
+        hc = next((h for h in (tls or {}).get("host_certs") or [] if h.get("name") == hostname), None)
+        add(f"certificate for {hostname} is P-384", hc and hc.get("key") == "secp384r1",
+            f"key {hc.get('key')}" if hc else "no certificate under " + LE_LIVE_DIR)
+    wss = (ann or {}).get("wss_port")
+    add(f"nym-node announces WSS on {WSS_PORT}", wss == WSS_PORT,
+        "nym-node API not answering" if ann is None else f"announces {wss}")
+    if ip_copy_ok is not None:
+        add("landing page copy for IP access is current", ip_copy_ok,
+            f"/var/www/{IP_WEBROOT_NAME}/index.html differs from the hostname page — Deploy the landing page",
+            gate=False)
+    return checks
+
+
 # --- nym-bridge upgrade (nginx HTTPS -> 8443, bridge 0.4.x, NTM host firewall) ----
 # Nym's "Bridges Upgrade & Implementation Guide", run headless per node:
 #   nginx   setup-nginx-proxy-wss.sh with HTTPS_PORT (frees 443 for the bridge)
 #   bridge  quic_bridge_deployment.sh (binary + TLS/443, SSH/2222 transports)
+#   announce  maestro's own step: nym-node announces wss://<ip>:9001 (TLS upgrade)
 #   ntm     network-tunnel-manager.sh configure_network_firewall
 # The three upstream scripts are NOT fetched here: the orchestrator ships the exact
 # reviewed copies over mTLS with their sha256, so every node runs the same bytes.
@@ -4653,12 +4879,22 @@ def act_agent_port_abort(params):
 #   * NTM ends with `-P INPUT DROP` and only allows its own port list — which has
 #     8443 but not the agent's port. The runner guarantees an ACCEPT rule for the
 #     agent port before NTM runs and re-checks it afterwards.
+# The TLS-upgrade version of the nginx script (IP address certificate) adds:
+#   * `nym-node run -w --init-only` without --id, i.e. on a `default-nym-node`
+#     that maestro nodes don't have (it would init a second node with new keys),
+#     announcing only PUBLIC_IP/PUBLIC_IPV6. The runner turns that off
+#     (NYM_NODE points nowhere) and announces itself in the `announce` step:
+#     with the node's real --id, the addresses the node already announces, and
+#     only when the IP address certificate covers all of them.
+#   * a second copy of the landing page in /var/www/nym-ip (default server on
+#     port 80 until the IP certificate exists); the runner keeps it identical
+#     to the hostname page, and landing_deploy updates it too.
 BRIDGE_DIR = os.path.join(CERTDIR, "bridge")
 BRIDGE_STATE = os.path.join(BRIDGE_DIR, "state.json")
 BRIDGE_LOG = os.path.join(BRIDGE_DIR, "upgrade.log")
 BRIDGE_RUNNER = os.path.join(BRIDGE_DIR, "runner.py")
 BRIDGE_UNIT = "maestro-bridge-upgrade"
-BRIDGE_STEPS = ("nginx", "bridge", "ntm")
+BRIDGE_STEPS = ("nginx", "bridge", "announce", "ntm")
 BRIDGE_SCRIPTS = {"nginx": "setup-nginx-proxy-wss.sh",
                   "bridge": "quic_bridge_deployment.sh",
                   "ntm": "network-tunnel-manager.sh"}
@@ -4669,13 +4905,24 @@ _BRIDGE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 BRIDGE_RUNNER_TEMPLATE = r'''#!/usr/bin/env python3
 """Generated by nym-maestro-agent: nym-bridge upgrade, one shot.
 Progress protocol: JSON state file (atomic replace) + append-only log."""
-import base64, fcntl, hashlib, json, os, shutil, subprocess, sys, tarfile, time, traceback
+import base64, difflib, fcntl, hashlib, ipaddress, json, os, re, shutil, subprocess, sys
+import tarfile, time, traceback, urllib.request
 
 P = json.loads(base64.b64decode("@PARAMS@").decode("utf-8"))
 STATE, LOG, WORK = P["state_file"], P["log_file"], P["work_dir"]
 HOST, HTTPS_PORT, AGENT_PORT = P["hostname"], int(P["https_port"]), int(P["agent_port"])
 INDEX = os.path.join(P["webroot"], HOST, "index.html")
-NGINX_DIRS = ("/etc/nginx/sites-available", "/etc/nginx/sites-enabled")
+IP_INDEX = os.path.join(P["webroot"], "nym-ip", "index.html")
+IP_CERT = P.get("ip_cert") or "/var/lib/lego/certificates/nym-ip.crt"
+# node_api / path / announce_wait are never set by the agent; test_bridge.py runs
+# the announce step against fakes through them
+NODE_API = P.get("node_api") or "http://127.0.0.1:8080/api/v1"
+ANNOUNCE_WAIT = int(P.get("announce_wait") or 300)
+# the nginx script announces through NYM_NODE when it is executable; this path
+# never is, so the announce step below stays the only place that does it
+NO_ANNOUNCE = "/nonexistent/nym-maestro-announces-wss-itself"
+LE_DIR = P.get("le_dir") or "/etc/letsencrypt"
+NGINX_DIRS = tuple(P.get("nginx_dirs") or ("/etc/nginx/sites-available", "/etc/nginx/sites-enabled"))
 STAMP = time.strftime("%Y%m%d_%H%M%S")
 
 _state = {"version": 1, "started_at": int(time.time()), "phase": "starting",
@@ -4811,9 +5058,10 @@ def log_since(offset):
 
 def base_env(**extra):
     env = {k: v for k, v in os.environ.items()
-           if k not in ("ENV_FILE", "HTTPS_PORT", "HOSTNAME", "EMAIL", "SSH_CONNECTION")}
+           if k not in ("ENV_FILE", "HTTPS_PORT", "HOSTNAME", "EMAIL", "SSH_CONNECTION",
+                        "PUBLIC_IP", "PUBLIC_IPV6", "NYM_NODE", "MODE")}
     env.update(HOME="/root", DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l",
-               PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+               PATH=P.get("path") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     env.update(extra)
     return env
 
@@ -4826,21 +5074,39 @@ def fresh_dir(name):
 
 
 def restore_nginx(tar_path):
-    """Put sites-available/-enabled back exactly as they were before the step."""
+    """Put sites-available/-enabled back exactly as they were before the step.
+    Unpacked into a staging folder first: the live folders are only swapped
+    once the whole archive is out, so a failed unpack never leaves nginx with
+    half a config. Our own archive of /etc/nginx, so links are trusted —
+    sites-enabled is made of absolute symlinks, which Python >= 3.14 refuses
+    to unpack by default (the 'data' filter)."""
+    stage = os.path.join(WORK, "restore-" + STAMP)
     try:
-        for d in NGINX_DIRS:
-            if os.path.isdir(d):
-                os.rename(d, d + ".maestro-failed-" + STAMP)
+        shutil.rmtree(stage, ignore_errors=True)
+        os.makedirs(stage, mode=0o700)
         with tarfile.open(tar_path) as t:
-            t.extractall("/")
-        rc, _, err = sh(["nginx", "-t"])
-        if rc == 0:
-            sh(["systemctl", "restart", "nginx"], timeout=60)
-            note("nginx config restored from " + tar_path)
-        else:
-            note("nginx config restored from %s but nginx -t fails: %s" % (tar_path, err.strip()[-200:]))
+            try:
+                t.extractall(stage, filter="fully_trusted")
+            except TypeError:                     # Python without extraction filters
+                t.extractall(stage)
+        for d in NGINX_DIRS:
+            if not os.path.isdir(os.path.join(stage, d.lstrip("/"))):
+                raise RuntimeError("the archive has no " + d)
+        for d in NGINX_DIRS:
+            if os.path.lexists(d):
+                os.rename(d, d + ".maestro-failed-" + STAMP)
+            os.rename(os.path.join(stage, d.lstrip("/")), d)
     except Exception as e:
-        note("could NOT restore the nginx config from %s: %s" % (tar_path, e))
+        note("could NOT restore the nginx config from %s (live config left as it is): %s" % (tar_path, e))
+        return
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    rc, _, err = sh(["nginx", "-t"])
+    if rc == 0:
+        sh(["systemctl", "restart", "nginx"], timeout=60)
+        note("nginx config restored from " + tar_path)
+    else:
+        note("nginx config restored from %s but nginx -t fails: %s" % (tar_path, err.strip()[-200:]))
 
 
 def step_nginx():
@@ -4867,12 +5133,25 @@ def step_nginx():
     save()
 
     wait_dpkg()
-    rc = run_logged(["bash", P["scripts"]["nginx"]],
-                    base_env(HOSTNAME=HOST, EMAIL=P["email"], HTTPS_PORT=str(HTTPS_PORT)),
-                    cwd, 900)
+    prepare_p384(cwd)
+    env = base_env(HOSTNAME=HOST, EMAIL=P["email"], HTTPS_PORT=str(HTTPS_PORT), NYM_NODE=NO_ANNOUNCE)
+    if P.get("public_ip"):
+        env["PUBLIC_IP"] = P["public_ip"]
+    if P.get("public_ipv6"):
+        env["PUBLIC_IPV6"] = P["public_ipv6"]
+    offset = os.path.getsize(LOG) if os.path.exists(LOG) else 0
+    rc = run_logged(["bash", P["scripts"]["nginx"]], env, cwd, 900)
     problem = None
     if rc != 0:
         problem = "setup-nginx-proxy-wss.sh exited with %d" % rc
+        out = log_since(offset)
+        if "does not cover" in out:
+            problem += (" — the IP address certificate does not cover every address the node "
+                        "announces (Let's Encrypt must reach tcp/80 on each of them, IPv6 too)")
+        elif "lego failed" in out:
+            problem += " — lego could not get the IP address certificate (tcp/80 reachable?)"
+        elif "certbot failed" in out:
+            problem += " — certbot failed for the hostname certificate"
     elif sh(["nginx", "-t"])[0] != 0:
         problem = "nginx -t fails after the nginx step"
     elif not wait_listening("nginx", 80):
@@ -4888,9 +5167,79 @@ def step_nginx():
             shutil.copyfile(_state["backups"]["landing"], tmp)
             os.replace(tmp, INDEX)
             note("landing page was changed by the nginx script — restored the previous page")
+    sync_ip_copy()
     if problem:
         restore_nginx(tar_path)
         raise StepFailed(problem)
+
+
+def prepare_p384(cwd):
+    """The nginx script re-issues a non-P-384 hostname certificate with
+    --force-renewal --key-type ecdsa --elliptic-curve secp384r1. certbot refuses
+    that when the renewal config has reuse_key = True ("Unable to change the
+    --elliptic-curve of this certificate because --reuse-key is set"; BG01,
+    2026-12-18). For exactly that case, re-issue it here once with --new-key
+    (new P-384 key now, reuse_key kept for later renewals); the script then
+    finds a P-384 certificate and leaves it alone."""
+    conf = os.path.join(LE_DIR, "renewal", HOST + ".conf")
+    pem = os.path.join(LE_DIR, "live", HOST, "cert.pem")
+    try:
+        with open(conf) as f:
+            reuse = re.search(r"^\s*reuse_key\s*=\s*true\s*$", f.read(), re.M | re.I)
+    except OSError:
+        return
+    if not reuse or not os.path.exists(pem):
+        return
+    rc, out, _ = sh(["openssl", "x509", "-in", pem, "-noout", "-text"])
+    if rc != 0 or "secp384r1" in out:
+        return
+    log("the certificate for %s reuses its key (reuse_key = True) and is not P-384: "
+        "re-issuing it with --new-key before the nginx script runs" % HOST)
+    rc = run_logged(["certbot", "certonly", "--nginx", "--non-interactive", "--cert-name", HOST,
+                     "-d", HOST, "--key-type", "ecdsa", "--elliptic-curve", "secp384r1",
+                     "--force-renewal", "--new-key"], base_env(), cwd, 600)
+    if rc != 0:
+        raise StepFailed("certbot could not re-issue the certificate for %s as P-384 with --new-key "
+                         "(its renewal config has reuse_key = True) — nothing was changed; see the log"
+                         % HOST)
+    sh(["systemctl", "reload", "nginx"], timeout=60)
+    note("re-issued the certificate for %s as P-384 with --new-key (reuse_key = True)" % HOST)
+
+
+def write_nofollow(path, data):
+    """Replace path with data; never writes through a symlink (O_NOFOLLOW on the
+    temp file, rename over the target)."""
+    tmp = path + ".maestro-tmp"
+    with_suppress(os.unlink, tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def with_suppress(fn, *a):
+    try:
+        fn(*a)
+    except Exception:
+        pass
+
+
+def sync_ip_copy():
+    """The script installs the landing page into /var/www/nym-ip as well. Keep
+    that copy byte-identical to the hostname page, which maestro manages."""
+    d = os.path.dirname(IP_INDEX)
+    if (not os.path.isdir(d) or os.path.islink(d) or os.path.islink(IP_INDEX)
+            or not os.path.isfile(INDEX) or os.path.islink(INDEX)):
+        return
+    with open(INDEX, "rb") as f:
+        data = f.read()
+    if os.path.isfile(IP_INDEX) and sha_file(IP_INDEX) == hashlib.sha256(data).hexdigest():
+        return
+    write_nofollow(IP_INDEX, data)
+    note("copied the landing page to " + IP_INDEX)
 
 
 def step_bridge():
@@ -4913,6 +5262,113 @@ def step_bridge():
                          "changes on failure — see the log)" % rc)
     if sh(["systemctl", "is-active", "nym-bridge"])[1].strip() != "active":
         raise StepFailed("nym-bridge.service is not active after the upgrade")
+
+
+def canon(a):
+    return str(ipaddress.ip_address(str(a).strip().strip("[]")))
+
+
+def cert_ips(path):
+    """IP addresses the certificate at path is valid for, or None."""
+    rc, out, _ = sh(["openssl", "x509", "-in", path, "-noout", "-checkend", "3600"])
+    if rc != 0:
+        return None          # missing, unreadable, or expires within the hour
+    rc, out, _ = sh(["openssl", "x509", "-in", path, "-noout", "-ext", "subjectAltName"])
+    if rc != 0:
+        return None
+    ips = set()
+    for m in re.finditer(r"IP Address:([0-9A-Fa-f.:]+)", out):
+        try:
+            ips.add(canon(m.group(1)))
+        except ValueError:
+            pass
+    return ips
+
+
+def api(path):
+    with urllib.request.urlopen(NODE_API + path, timeout=5) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def announcement():
+    try:
+        ws = api("/gateway/client-interfaces/mixnet-websockets")
+        hi = api("/host-information")
+    except Exception:
+        return None
+    data = hi.get("data", hi)
+    return {"wss_port": ws.get("wss_port"),
+            "ips": sorted(canon(a) for a in data.get("ip_address") or [])}
+
+
+def announced_as_wanted(ips):
+    now = announcement()
+    return bool(now) and now["wss_port"] == 9001 and now["ips"] == sorted(ips)
+
+
+def restore_config(backup, cfg):
+    shutil.copyfile(backup, cfg + ".maestro-tmp")
+    os.replace(cfg + ".maestro-tmp", cfg)
+
+
+def restart_nym():
+    # an exit gateway with ~15k WireGuard peers can take minutes to stop; the
+    # heartbeat keeps going through run_logged meanwhile
+    return run_logged(["systemctl", "restart", P["nym_service"]], base_env(),
+                      fresh_dir("announce-cwd"), 600) == 0
+
+
+def step_announce():
+    """nym-node announces wss://<ip>:9001 — with its real --id, for exactly the
+    addresses it already announces, and only if the IP certificate covers them."""
+    ips = sorted(canon(a) for a in P["announce_ips"])
+    covered = cert_ips(IP_CERT)
+    if covered is None:
+        raise StepFailed("no valid IP address certificate at %s — run the nginx step first" % IP_CERT)
+    missing = [a for a in ips if a not in covered]
+    if missing:
+        raise StepFailed("the IP address certificate does not cover %s (it covers %s); clients "
+                         "could not verify wss:// there. Make tcp/80 reachable on that address and "
+                         "re-run the nginx step, or stop announcing it"
+                         % (", ".join(missing), ", ".join(sorted(covered)) or "nothing"))
+    if announced_as_wanted(ips):
+        note("nym-node already announces WSS on 9001 for " + ", ".join(ips))
+        return
+    cfg = P["nym_cfg"]
+    backup = os.path.join(WORK, "config.toml.pre-" + STAMP)
+    shutil.copyfile(cfg, backup)
+    _state["backups"]["nym_config"] = backup
+    save()
+    with open(cfg) as f:
+        before = f.read()
+    # nym-node takes every flag from NYMNODE_* variables too; none may sneak in
+    env = {k: v for k, v in base_env().items() if not k.startswith(("NYMNODE_", "NYMMONDE_"))}
+    rc = run_logged([P["nym_bin"], "run", "--id", P["nym_id"], "-w", "--init-only",
+                     "--public-ips", ",".join(ips), "--announce-wss-port", "9001"],
+                    env, fresh_dir("announce-cwd"), 300)
+    with open(cfg) as f:
+        after = f.read()
+    diff = [l for l in difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=0)
+            if l[:1] in "+-" and not l.startswith(("+++", "---"))]
+    log("config.toml changes:\n" + ("\n".join(diff[:80]) or "(none)"))
+    if rc != 0:
+        restore_config(backup, cfg)
+        raise StepFailed("nym-node --init-only exited with %d; config.toml restored" % rc)
+    if not re.search(r"^\s*announce_wss_port\s*=\s*9001\b", after, re.M):
+        restore_config(backup, cfg)
+        raise StepFailed("config.toml has no announce_wss_port = 9001 after --init-only; restored")
+    if restart_nym():
+        end = time.time() + ANNOUNCE_WAIT
+        while time.time() < end:
+            if announced_as_wanted(ips):
+                note("nym-node announces wss://%s:9001" % ", ".join(ips))
+                return
+            time.sleep(5)
+            save()
+    restore_config(backup, cfg)
+    restart_nym()
+    raise StepFailed("nym-node did not come back announcing WSS on 9001 for %s — config.toml "
+                     "restored and nym-node restarted" % ", ".join(ips))
 
 
 def agent_rule_present():
@@ -4959,7 +5415,7 @@ def step_ntm():
         raise StepFailed("network-tunnel-manager.sh configure_network_firewall exited with %d" % rc)
 
 
-STEPS = {"nginx": step_nginx, "bridge": step_bridge, "ntm": step_ntm}
+STEPS = {"nginx": step_nginx, "bridge": step_bridge, "announce": step_announce, "ntm": step_ntm}
 
 
 def main():
@@ -5162,6 +5618,9 @@ def _bridge_checks(https_port, state=None, hostname=None):
         add("landing page intact", now == before or managed,
             "" if (now == before or managed)
             else "index.html is neither the page from before the upgrade nor a maestro build")
+
+    host_ok = host if host and _LANDING_HOST_RE.match(host) else None
+    checks += tls_expectations(read_tls(), read_announcement(), host_ok, _landing_ip_copy_ok(host_ok))
     return checks, sorted(f"{pr}/{po} {p}" for (pr, po, p) in listeners
                           if p in ("nginx", "nym-bridge"))
 
@@ -5192,6 +5651,7 @@ def act_bridge_status(params):
                if listen is not None and _LANDING_HOST_RE.match(host) and https_port != 443 else [])
     return {"ok": True, "kind": "bridge", "agent_port": PORT, "https_port": https_port,
             "nginx_listen": listen, "nginx_foreign_443": foreign,
+            "tls": read_tls(), "announcement": read_announcement(),
             "bridge_version": _bridge_version(), "nym": read_nym(),
             "listeners": listeners, "checks": checks,
             "passed": all(c["ok"] for c in checks if c["gate"]),
@@ -5230,26 +5690,34 @@ def act_bridge_upgrade(params):
     if node_id:
         if not isinstance(node_id, str) or not _BRIDGE_NODE_ID_RE.match(node_id):
             return bad("node_id contains unexpected characters")
-        cand = f"/root/.nym/nym-nodes/{node_id}/config/config.toml"
+        cand = os.path.join(NYM_NODES_DIR, node_id, "config", "config.toml")
         if os.path.isfile(cand):
             node_cfg = cand
     if node_cfg is None and "bridge" in steps:
         found = []
         with contextlib.suppress(Exception):
-            for d in sorted(os.listdir("/root/.nym/nym-nodes")):
-                c = f"/root/.nym/nym-nodes/{d}/config/config.toml"
+            for d in sorted(os.listdir(NYM_NODES_DIR)):
+                c = os.path.join(NYM_NODES_DIR, d, "config", "config.toml")
                 if os.path.isfile(c):
                     found.append(c)
         if len(found) != 1:
             return bad("cannot pick the nym-node config.toml unambiguously under "
-                       f"/root/.nym/nym-nodes ({len(found)} found) — check the node_id in the registry")
+                       f"{NYM_NODES_DIR} ({len(found)} found) — check the node_id in the registry")
         node_cfg = found[0]
+
+    tls = {}
+    if "nginx" in steps or "announce" in steps:
+        tls, err = _tls_run_params(params, node_id, "announce" in steps)
+        if err:
+            return bad(err)
 
     scripts = params.get("scripts") or {}
     staged = {}
     try:
         os.makedirs(BRIDGE_DIR, mode=0o700, exist_ok=True)
         for step in steps:
+            if step not in BRIDGE_SCRIPTS:
+                continue                  # announce: the runner's own step, no script
             item = scripts.get(step) or {}
             content = item.get("content")
             if not isinstance(content, str) or not content.startswith("#!"):
@@ -5274,7 +5742,8 @@ def act_bridge_upgrade(params):
         run_params = {"state_file": BRIDGE_STATE, "log_file": BRIDGE_LOG,
                       "work_dir": BRIDGE_DIR, "hostname": host, "email": email,
                       "https_port": https_port, "agent_port": PORT, "webroot": WEBROOT,
-                      "steps": steps, "scripts": staged, "node_cfg": node_cfg}
+                      "steps": steps, "scripts": staged, "node_cfg": node_cfg,
+                      "ip_cert": LEGO_IP_CERT, **tls}
         with open(BRIDGE_RUNNER, "w") as f:
             f.write(render_bridge_runner(run_params))
         os.chmod(BRIDGE_RUNNER, 0o700)
@@ -5298,7 +5767,61 @@ def act_bridge_upgrade(params):
     if rc != 0:
         return bad("systemd-run failed: " + ((err or out or "").strip() or f"exit {rc}"))
     return {"ok": True, "kind": "bridge", "started": True, "steps": steps,
-            "node_cfg": node_cfg, "unit": BRIDGE_UNIT}
+            "node_cfg": node_cfg, "unit": BRIDGE_UNIT,
+            "announce_ips": tls.get("announce_ips"), "nym_id": tls.get("nym_id")}
+
+
+# ExecStart flags that set what the announce step writes into config.toml: on the
+# command line they would override the config, and the announcement would not change
+_ANNOUNCE_CLI_CONFLICTS = ("--public-ips", "--announce-wss-port", "--announce-ws-port")
+
+
+def _tls_run_params(params, registry_id, announce):
+    """-> (run params, error). The addresses come from the node's own config
+    (what it announces today), never from a guess: the certificate must cover
+    exactly those, and the announcement must not change them."""
+    pub = _canon_ip(params.get("public_ip") or "")
+    if not pub or ipaddress.ip_address(pub).version != 4:
+        return None, "public_ip (the node's IPv4 address from the registry) missing or invalid"
+    svc = resolve_service()
+    _, _, cmd = _read_execstart(svc)
+    if cmd is None:
+        return None, f"cannot read the ExecStart of {svc}"
+    exec_id = _nym_id_from_execstart(cmd)
+    if exec_id and registry_id and exec_id != registry_id:
+        return None, (f"nym-node runs with --id {exec_id} but the registry says {registry_id} — "
+                      f"fix the node_id in maestro first")
+    nym_id = exec_id or registry_id
+    if not nym_id or not _BRIDGE_NODE_ID_RE.match(nym_id):
+        return None, "cannot tell the nym-node --id (not in ExecStart, not in the registry)"
+    cfg = os.path.join(NYM_NODES_DIR, nym_id, "config", "config.toml")
+    try:
+        with open(cfg) as f:
+            ips = nym_config_public_ips(f.read())
+    except OSError as e:
+        return None, f"cannot read {cfg}: {e}"
+    if not ips:
+        return None, f"no [host] public_ips in {cfg}"
+    v4 = [a for a in ips if ipaddress.ip_address(a).version == 4]
+    v6 = [a for a in ips if ipaddress.ip_address(a).version == 6]
+    if pub not in v4:
+        return None, f"the registry IP {pub} is not among the addresses the node announces ({', '.join(ips)})"
+    if len(v4) != 1 or len(v6) > 1:
+        return None, (f"the node announces {', '.join(ips)}; the IP certificate step handles one "
+                      f"IPv4 and at most one IPv6 address")
+    run = {"public_ip": pub, "public_ipv6": v6[0] if v6 else None, "announce_ips": ips,
+           "nym_id": nym_id, "nym_cfg": cfg, "nym_service": svc}
+    if announce:
+        binary = _binary_from_execstart(cmd)
+        if not binary or not os.path.isabs(binary) or not os.access(binary, os.X_OK):
+            return None, f"nym-node binary from ExecStart not executable: {binary}"
+        flags = {f["flag"] for f in parse_flags(cmd)}
+        clash = [f for f in _ANNOUNCE_CLI_CONFLICTS if f in flags]
+        if clash:
+            return None, (f"ExecStart sets {', '.join(clash)} — that overrides config.toml, so the "
+                          f"announce step would change nothing; move it into the config first")
+        run["nym_bin"] = binary
+    return run, None
 
 
 def act_bridge_upgrade_status(params):
