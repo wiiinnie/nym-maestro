@@ -626,6 +626,7 @@ async def poll_all(app: FastAPI) -> dict:
             disk=res.get("disk"),
             os_info=res.get("os"),
             concurrency=res.get("concurrency"),
+            tls=res.get("tls"),
         )
     return {"polled": len(nodes), "reachable": reachable}
 
@@ -686,6 +687,7 @@ async def repoll_nodes(app: FastAPI, nodes: list):
             disk=res.get("disk"),
             os_info=res.get("os"),
             concurrency=res.get("concurrency"),
+            tls=res.get("tls"),
         )
 
 

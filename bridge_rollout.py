@@ -2,14 +2,21 @@
 """Roll Nym's "Bridges Upgrade & Implementation Guide" over the fleet, via maestro.
 
 Per node, strictly one after the other:
-  1. nginx   move HTTPS (landing page / API) from 443 to 8443
-  2. bridge  upgrade nym-bridge (TLS on 443, SSH on 2222 next to 4443/4422)
-  3. ntm     network-tunnel-manager.sh configure_network_firewall
-  4. validate on the node (ss/systemd/nginx/firewall) AND from this machine
-             (TCP connects, landing page over http, HTTPS on 8443)
+  1. nginx     HTTPS (landing page / API) on 8443, hostname certificate P-384,
+               IP address certificate (lego) for the addresses the node announces
+  2. bridge    upgrade nym-bridge (TLS on 443, SSH on 2222 next to 4443/4422)
+  3. announce  nym-node announces wss://<ip>:9001 (maestro's own step: real --id,
+               unchanged addresses, only with a covering IP certificate; restarts nym-node)
+  4. ntm       network-tunnel-manager.sh configure_network_firewall
+  5. validate on the node (ss/systemd/nginx/firewall/certificates) AND from this
+     machine (TCP connects, landing page over http incl. redirects, certificates
+     and post-quantum key exchange on 8443/9001)
+
+Default steps: nginx,announce,ntm (the TLS upgrade, Dec 2026). The bridge step
+only when a new nym-bridge is due: --steps nginx,bridge,announce,ntm.
 
 Nothing is run over SSH: the steps go through the maestro agent's mTLS channel
-(agent >= 0.12.13, actions bridge_status / bridge_upgrade / bridge_upgrade_status).
+(agent >= 0.12.17, actions bridge_status / bridge_upgrade / bridge_upgrade_status).
 The node list comes from the running orchestrator (GET /api/nodes).
 
 The three upstream scripts are downloaded ONCE here, checked against the sha256
@@ -17,7 +24,7 @@ of the versions that were reviewed, and shipped to every node — the nodes neve
 fetch them themselves, so all nodes run identical bytes.
 
   .venv/bin/python bridge_rollout.py --check --all            # read-only status
-  .venv/bin/python bridge_rollout.py --email you@example.org --nodes AT01
+  .venv/bin/python bridge_rollout.py --email you@example.org --nodes DE01
   .venv/bin/python bridge_rollout.py --email you@example.org --all
 
 Stops at the first node that fails (use --continue-on-error to keep going).
@@ -36,18 +43,31 @@ from pathlib import Path
 import httpx
 
 UPSTREAM_BASE = "https://raw.githubusercontent.com/nymtech/nym/develop/scripts/nym-node-setup/"
-# sha256 of the upstream versions reviewed on 2026-12-01. A different hash means
-# upstream changed: read the diff, then pass --accept-upstream-change.
+# sha256 of the reviewed upstream versions. A different hash means upstream
+# changed: read the diff, then pass --accept-upstream-change.
+#   nginx  2026-12-18, TLS upgrade (lego IP certificate, P-384, ML-KEM, WSS announce;
+#          the announce is disabled by the runner, see agent.py)
+#   bridge 2026-12-01 (the 2026-12-18 version only changes how releases are found)
+#   ntm    2026-12-18 (iptables-persistent check, boot loader enabled, NIP-16 port 4242)
 UPSTREAM = {
     "nginx": ("setup-nginx-proxy-wss.sh",
-              "036b5196a731af61d98fe40a4fad0ae743f6cad86106ef47feafa54f4dfd730f"),
+              "08f7f36806f403cc8a9a226050d6155f3757bb3e616b1bf8b737a3ef6b958932"),
     "bridge": ("quic_bridge_deployment.sh",
                "6619bedc140d16bded232c4cd84184a63b4f492f36892e5279303f66170c9fac"),
     "ntm": ("network-tunnel-manager.sh",
-            "e2b5be23cc217dc6912df202157cd3d47261a10d5d371b1694da9c3a48d17eda"),
+            "a2ff91264d279b1d37ec77c27308433ed47616516b83ec99a6d046eb697a1d4a"),
 }
-STEPS = ("nginx", "bridge", "ntm")
-MIN_AGENT = (0, 12, 13)
+STEPS = ("nginx", "bridge", "announce", "ntm")
+DEFAULT_STEPS = ("nginx", "announce", "ntm")
+# 0.12.17: the runner stops the TLS-upgrade nginx script from announcing on a
+# default-nym-node, and runs the announce step itself. Older agents must not
+# run the new nginx script.
+# 0.12.18: the announce step needs no script, and a failed nginx step is rolled
+# back safely (0.12.17 moved the live sites-* folders aside, then could not unpack
+# the backup's absolute symlinks under Python 3.14 — BG01, 2026-12-18)
+MIN_AGENT = (0, 12, 18)
+MIN_AGENT_ANNOUNCE = MIN_AGENT
+WSS_PORT = 9001
 HOME = Path(os.environ.get("MAESTRO_BRIDGE_DIR") or (Path.home() / ".nym-maestro" / "bridge"))
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,}$")
 
@@ -91,17 +111,26 @@ def verify_script(step, content, accept_change=False):
     return sha, sha != pinned
 
 
-def load_scripts(steps, accept_change=False, refresh=False):
+def _download(name, path):
+    r = httpx.get(UPSTREAM_BASE + name, timeout=30, follow_redirects=True)
+    r.raise_for_status()
+    path.write_text(r.text, encoding="utf-8")
+
+
+def load_scripts(steps, accept_change=False, refresh=False, _fetch=_download):
     d = HOME / "upstream"
     d.mkdir(parents=True, exist_ok=True)
     out = {}
     for step in steps:
-        name, _ = UPSTREAM[step]
+        if step not in UPSTREAM:
+            continue                      # announce: maestro's own step, no script
+        name, pinned = UPSTREAM[step]
         path = d / name
         if refresh or not path.exists():
-            r = httpx.get(UPSTREAM_BASE + name, timeout=30, follow_redirects=True)
-            r.raise_for_status()
-            path.write_text(r.text, encoding="utf-8")
+            _fetch(name, path)
+        elif hashlib.sha256(path.read_bytes()).hexdigest() != pinned:
+            # a cached copy of an older reviewed version: the pin moved on
+            _fetch(name, path)
         content = path.read_text(encoding="utf-8")
         sha, changed = verify_script(step, content, accept_change)
         out[step] = {"content": content, "sha256": sha}
@@ -153,7 +182,7 @@ def agent_exec(ctx, node, action, params=None, timeout=40):
     if r.status_code != 200:
         msg = (body or {}).get("error") or f"HTTP {r.status_code}"
         if "unknown action" in msg:
-            msg = "agent too old for the bridge actions — Update agent to 0.12.13 first"
+            msg = "agent too old for the bridge actions — Update agent first"
         raise AgentError(msg)
     return body
 
@@ -167,41 +196,87 @@ def tcp_open(ip, port, timeout=6):
         return False
 
 
-def external_checks(node, https_port, landing_sha=None, _tcp=tcp_open, _get=None):
+def tls_probe(addr, port, servername=None, timeout=15):
+    """One TLS handshake with the openssl CLI (Python's ssl cannot report the
+    negotiated key-exchange group). Without servername: no SNI and the certificate
+    is verified for the IP address — what a Nym client connecting to an IP sees.
+    -> {verified, group, sig, error} or None when openssl is not installed."""
+    import shutil
+    import subprocess
+    if not shutil.which("openssl"):
+        return None
+    target = f"[{addr}]:{port}" if ":" in addr else f"{addr}:{port}"
+    argv = ["openssl", "s_client", "-connect", target]
+    argv += (["-servername", servername, "-verify_hostname", servername] if servername
+             else ["-noservername", "-verify_ip", addr])
+    try:
+        out = subprocess.run(argv, input=b"", capture_output=True, timeout=timeout).stdout.decode(
+            "utf-8", "replace")
+    except Exception as e:
+        return {"verified": False, "group": None, "sig": None, "error": f"{type(e).__name__}: {e}"}
+    return parse_s_client(out)
+
+
+def parse_s_client(out):
+    def grab(pat):
+        m = re.search(pat, out or "")
+        return m.group(1).strip() if m else None
+    code = grab(r"Verify return code: (\d+)")
+    return {"verified": code == "0", "group": grab(r"Negotiated TLS1\.3 group: (\S+)"),
+            "sig": grab(r"Peer signature type: (\S+)"),
+            "error": None if code == "0" else (grab(r"Verify return code: (.*)") or "no TLS handshake")}
+
+
+def have_ipv6():
+    """Does this machine have an IPv6 route at all? (UDP connect sends nothing.)"""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+            s.connect(("2001:4860:4860::8888", 53))
+        return True
+    except OSError:
+        return False
+
+
+def external_checks(node, https_port, landing_sha=None, _tcp=tcp_open, _get=None,
+                    _tls=tls_probe, announced=None, _have_v6=have_ipv6):
     """What the node looks like from outside — the only view that includes the
-    provider firewall. Returns a list of {name, ok, gate, detail}."""
+    provider firewall. `announced` = addresses nym-node announces (from
+    bridge_status); an IPv6 one is checked when this machine has IPv6.
+    Returns a list of {name, ok, gate, detail}."""
     ip, host = node["ip"], node["hostname"]
     checks = []
 
     def add(name, ok, detail="", gate=True):
-        checks.append({"name": name, "ok": bool(ok), "gate": gate, "detail": detail})
+        checks.append({"name": name, "ok": bool(ok), "gate": gate, "detail": "" if ok else detail})
 
     for port, what, gate in ((80, "landing page (http)", True), (443, "bridge TLS", True),
                              (https_port, "HTTPS", True), (4443, "bridge TLS (old port)", True),
                              (4422, "bridge SSH (old port)", True), (2222, "bridge SSH", False),
-                             (9001, "WSS", True), (8080, "nym-node API", True)):
+                             (WSS_PORT, "WSS", True), (8080, "nym-node API", True)):
         ok = _tcp(ip, port)
         add(f"tcp/{port} reachable ({what})", ok,
-            "" if ok else "closed from here — node firewall or provider firewall/security group",
-            gate)
+            "closed from here — node firewall or provider firewall/security group", gate)
 
     get = _get or (lambda url, **kw: httpx.get(url, timeout=15, **kw))
     try:
         resolved = socket.gethostbyname(host)
-        add(f"{host} resolves to the node", resolved == ip,
-            "" if resolved == ip else f"resolves to {resolved}, node is {ip}", gate=False)
+        add(f"{host} resolves to the node", resolved == ip, f"resolves to {resolved}, node is {ip}",
+            gate=False)
     except OSError as e:
         add(f"{host} resolves", False, str(e), gate=False)
-    try:
-        r = get(f"http://{host}/")
-        ok = r.status_code == 200
-        detail = "" if ok else f"HTTP {r.status_code}"
-        if ok and landing_sha:
-            same = hashlib.sha256(r.content).hexdigest() == landing_sha
-            ok, detail = same, ("" if same else "served page differs from the page before the upgrade")
-        add(f"http://{host}/ serves the landing page", ok, detail)
-    except Exception as e:
-        add(f"http://{host}/ serves the landing page", False, f"{type(e).__name__}: {e}")
+    # port 80 redirects to https://…:8443 once a site has its certificate; the page
+    # behind the redirect (nym-node serves it from the same web root) is what counts
+    for url in (f"http://{host}/", f"http://{ip}/"):
+        name = f"{url} serves the landing page"
+        try:
+            r = get(url, follow_redirects=True)
+            ok, detail = r.status_code == 200, f"HTTP {r.status_code}"
+            if ok and landing_sha:
+                ok = hashlib.sha256(r.content).hexdigest() == landing_sha
+                detail = "served page differs from the page on the node"
+            add(name, ok, detail)
+        except Exception as e:
+            add(name, False, f"{type(e).__name__}: {e}")
     try:
         r = get(f"https://{host}:{https_port}/")
         add(f"https://{host}:{https_port}/ answers with a valid certificate",
@@ -209,6 +284,32 @@ def external_checks(node, https_port, landing_sha=None, _tcp=tcp_open, _get=None
     except Exception as e:
         add(f"https://{host}:{https_port}/ answers with a valid certificate", False,
             f"{type(e).__name__}: {e}")
+
+    addrs = [ip]
+    v6 = [a for a in (announced or []) if ":" in a]
+    if v6:
+        if _have_v6():
+            addrs += v6[:1]
+        else:
+            add(f"IPv6 {v6[0]} checked from here", False,
+                "this machine has no IPv6 route — not checked from outside", gate=False)
+    for addr in addrs:
+        for port in (https_port, WSS_PORT):
+            p = _tls(addr, port)
+            label = f"{addr}:{port}" if ":" not in addr else f"[{addr}]:{port}"
+            if p is None:
+                add(f"{label} TLS checked", False, "openssl not installed here", gate=False)
+                continue
+            add(f"{label} IP address certificate valid", p["verified"], p.get("error") or "")
+            add(f"{label} post-quantum key exchange", "MLKEM" in (p.get("group") or ""),
+                f"negotiated {p.get('group') or 'nothing'}")
+            add(f"{label} P-384 certificate", "secp384r1" in (p.get("sig") or ""),
+                f"signature {p.get('sig') or 'unknown'}")
+    p = _tls(ip, https_port, servername=host)
+    if p is not None:
+        add(f"{host}:{https_port} hostname certificate valid", p["verified"], p.get("error") or "")
+        add(f"{host}:{https_port} hostname certificate P-384", "secp384r1" in (p.get("sig") or ""),
+            f"signature {p.get('sig') or 'unknown'} — the nginx step re-issues it once")
     return checks
 
 
@@ -311,8 +412,8 @@ def run_node(ctx, node, args, scripts):
     else:
         params = {"hostname": node["hostname"], "email": args.email,
                   "https_port": args.https_port, "steps": args.steps,
-                  "node_id": node.get("node_id"),
-                  "scripts": {s: scripts[s] for s in args.steps}}
+                  "node_id": node.get("node_id"), "public_ip": node["ip"],
+                  "scripts": {s: scripts[s] for s in args.steps if s in scripts}}
         try:
             started = agent_exec(ctx, node, "bridge_upgrade", params, timeout=90)
         except AgentError as e:
@@ -324,7 +425,9 @@ def run_node(ctx, node, args, scripts):
             say(f"  {mark(False)} {res['error']}")
             return res
         say(f"  started ({', '.join(started.get('steps') or [])}), nym-node config: "
-            f"{started.get('node_cfg') or 'n/a'}")
+            f"{started.get('node_cfg') or 'n/a'}"
+            + (f", announces {', '.join(started['announce_ips'])} (--id {started.get('nym_id')})"
+               if started.get("announce_ips") else ""))
         try:
             final = wait_for_run(ctx, node)
         except AgentError as e:
@@ -363,7 +466,14 @@ def run_node(ctx, node, args, scripts):
     except AgentError:
         pass
     print_checks("on the node", final_checks)
-    ext = external_checks(node, args.https_port, landing_sha)
+    announced = None
+    try:
+        announced = (agent_exec(ctx, node, "bridge_status", {"https_port": args.https_port,
+                                                             "hostname": node["hostname"]})
+                     .get("announcement") or {}).get("ips")
+    except AgentError:
+        pass
+    ext = external_checks(node, args.https_port, landing_sha, announced=announced)
     print_checks("from this machine", ext)
     res["checks"], res["external"] = final_checks, ext
     res["ok"] = gates_pass(final_checks) and gates_pass(ext)
@@ -400,8 +510,9 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true", help="read-only: validate, change nothing")
     ap.add_argument("--email", default=os.environ.get("MAESTRO_ACME_EMAIL", ""),
                     help="contact address for certbot (or env MAESTRO_ACME_EMAIL)")
-    ap.add_argument("--steps", default=",".join(STEPS),
-                    help="subset of nginx,bridge,ntm (default: all, always in that order)")
+    ap.add_argument("--steps", default=",".join(DEFAULT_STEPS),
+                    help="subset of " + ",".join(STEPS) + " (default: " + ",".join(DEFAULT_STEPS)
+                         + "; always run in that order)")
     ap.add_argument("--https-port", type=int, default=8443)
     ap.add_argument("--force", action="store_true", help="run the steps even if the checks already pass")
     ap.add_argument("--continue-on-error", action="store_true")
@@ -413,16 +524,19 @@ def main(argv=None):
 
     args.steps = [s for s in STEPS if s in {x.strip() for x in args.steps.split(",")}]
     if not args.steps:
-        raise SystemExit("--steps: nothing left (choose from nginx,bridge,ntm)")
+        raise SystemExit("--steps: nothing left (choose from " + ",".join(STEPS) + ")")
     if not args.check and not EMAIL_RE.match(args.email or ""):
         raise SystemExit("--email is required for a real run (certbot contact address)")
 
     nodes = pick_nodes(fetch_nodes(args.maestro), args)
     ctx = mtls_context()
+    need = MIN_AGENT_ANNOUNCE if "announce" in args.steps and not args.check else MIN_AGENT
     old = [n["name"] for n in nodes
-           if version_tuple((n.get("status") or {}).get("agent_version")) < MIN_AGENT]
+           if version_tuple((n.get("status") or {}).get("agent_version")) < need]
     if old:
-        raise SystemExit("these nodes need Update agent (>= 0.12.13) first: " + ", ".join(old))
+        hint = ""
+        raise SystemExit("these nodes need Update agent (>= %s) first%s: %s"
+                         % (".".join(map(str, need)), hint, ", ".join(old)))
 
     scripts = {}
     if not args.check:
@@ -430,7 +544,10 @@ def main(argv=None):
         scripts = load_scripts(args.steps, args.accept_upstream_change, args.refresh_upstream)
         say(f"\nAbout to run [{', '.join(args.steps)}] with HTTPS on {args.https_port} on "
             f"{len(nodes)} node(s), one after the other:\n  " + ", ".join(n["name"] for n in nodes))
-        say("Each node's nginx and nym-bridge restart; nym-node itself is not restarted.")
+        say("Each node's nginx restarts" + (", nym-bridge restarts" if "bridge" in args.steps else "")
+            + (", and nym-node restarts only where the announce step has to change the WSS "
+               "announcement (can take minutes on a busy gateway)"
+               if "announce" in args.steps else "; nym-node is not restarted") + ".")
         if not args.yes and input("Type 'yes' to start: ").strip().lower() != "yes":
             raise SystemExit("aborted")
 

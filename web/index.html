@@ -2539,6 +2539,45 @@ function routingPill(x){
   return p;
 }
 
+// TLS certificates from the status poll (agent >= 0.12.17). The IP address
+// certificate (lego, Let's Encrypt "shortlived") lives ~6 days and is renewed by
+// lego-renew.timer — a broken timer cuts clients off from wss://<ip>:9001 within
+// days, so it gets a red pill early. certbot renews hostname certs 30 days ahead.
+function tlsIssues(n){
+  const t = n.status && n.status.tls;
+  if(!t) return [];
+  const now = Date.now() / 1000, out = [];
+  const hrs = s => Math.floor(s / 3600), days = s => Math.floor(s / 86400);
+  const ip = t.ip_cert;
+  if(ip && ip.not_after){
+    const left = ip.not_after - now;
+    if(left <= 0) out.push({bad:true, text:'IP cert expired', tip:'IP address certificate expired'});
+    else if(left < 36 * 3600) out.push({bad:true, text:'IP cert ' + hrs(left) + 'h',
+      tip:'IP address certificate expires in ' + hrs(left) + ' h — lego-renew.timer should have renewed it'});
+    if(t.lego_timer === false) out.push({bad:true, text:'lego timer off',
+      tip:'lego-renew.timer is not active — the IP address certificate will not be renewed'});
+  }
+  (t.host_certs || []).filter(h => !n.hostname || h.name === n.hostname).forEach(h => {
+    if(!h.not_after) return;
+    const left = h.not_after - now;
+    if(left <= 0) out.push({bad:true, text:'cert expired', tip:h.name + ': certificate expired'});
+    else if(left < 7 * 86400) out.push({bad:true, text:'cert ' + days(left) + 'd',
+      tip:h.name + ': certificate expires in ' + days(left) + ' days (certbot renews 30 days ahead)'});
+    else if(left < 14 * 86400) out.push({bad:false, text:'cert ' + days(left) + 'd',
+      tip:h.name + ': certificate expires in ' + days(left) + ' days (certbot renews 30 days ahead)'});
+  });
+  return out;
+}
+function tlsPill(n){
+  const iss = tlsIssues(n);
+  if(!iss.length) return null;
+  const bad = iss.some(i => i.bad);
+  const p = el('span', 'pill ' + (bad ? 'bad' : 'warn'), (iss.find(i => i.bad) || iss[0]).text);
+  p.style.whiteSpace = 'nowrap';
+  p.title = iss.map(i => i.tip).join('\n');
+  return p;
+}
+
 // fleet-wide totals above the table — ALWAYS over all nodes, never the selection
 function renderFleetSummary(){
   const box = document.getElementById('fleet-summary');
@@ -2584,6 +2623,29 @@ function renderFleetSummary(){
       : 'Routing scores not checked yet');
   if(rtLow > 0) rt.querySelector('.fs-val').style.color = 'var(--danger)';
   box.append(rt);
+  let tlsBad = 0, ipCerts = 0, tlsKnown = 0;
+  nodes.forEach(n => {
+    const t = n.status && n.status.tls;
+    if(!t) return;
+    tlsKnown++;
+    if(t.ip_cert) ipCerts++;
+    if(tlsIssues(n).some(i => i.bad)) tlsBad++;
+  });
+  const tl = item('TLS issues', tlsKnown ? String(tlsBad) : '—',
+    tlsKnown
+      ? tlsBad + ' node(s) with an expiring/expired certificate or a stopped lego-renew.timer · '
+        + ipCerts + ' of ' + nodes.length + ' nodes have an IP address certificate'
+      : 'No certificate data yet (agent >= 0.12.17)');
+  if(tlsBad > 0) tl.querySelector('.fs-val').style.color = 'var(--danger)';
+  box.append(tl);
+  // rollout progress of Nym's TLS upgrade: wss://<ip>:9001 needs the IP address certificate
+  const ic = item('IP cert', tlsKnown ? ipCerts + '/' + nodes.length : '—',
+    tlsKnown
+      ? ipCerts + ' of ' + nodes.length + ' nodes have a Let\'s Encrypt certificate for their IP address '
+        + '(needed for wss://<ip>:9001 from the January client release on). Roll out with bridge_rollout.py.'
+      : 'No certificate data yet (agent >= 0.12.17)');
+  if(tlsKnown && ipCerts < nodes.length) ic.querySelector('.fs-val').style.color = 'var(--warn)';
+  box.append(ic);
 }
 
 function renderTable(){
@@ -2676,6 +2738,8 @@ function renderTable(){
     }
     const rp = routingPill(n.nyx);
     if(rp) nrow.append(rp);
+    const tp = tlsPill(n);
+    if(tp) nrow.append(tp);
     nameWrap.append(nrow);
     const sub = [n.ip, n.hostname].filter(Boolean).join(' · ');
     nameWrap.append(el('div','sub', sub || n.node_id));
