@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.12.18"
+AGENT_VERSION = "0.12.19"
 
 try:
     with open(os.path.abspath(__file__), "rb") as _sf:
@@ -103,13 +103,13 @@ NYM_NODES_DIR = os.environ.get("MAESTRO_NYM_NODES_DIR", os.path.expanduser("~/.n
 BACKUP_DIR = os.environ.get("MAESTRO_BACKUP_DIR", os.path.join(CERTDIR, "backups"))
 
 
-def _run(cmd, timeout=6, merge=False):
+def _run(cmd, timeout=6, merge=False, env=None):
     try:
         if merge:
             p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout, env=env)
             return p.returncode, p.stdout, ""
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         return p.returncode, p.stdout, p.stderr
     except Exception:
         return 1, "", ""
@@ -705,6 +705,7 @@ def build_status():
         "disk": read_disk(),
         "os": read_os(),
         "tls": read_tls(),
+        "nat": read_nat(),
     }
 
 
@@ -1114,11 +1115,12 @@ def act_upgrade(params):
                     ntm_result = {"ok": False, "path": ntm_path, "error": f"NTM not run: {guard}"}
                     log.append(ntm_result["error"])
                 else:
-                    rc2, out2, _ = _run(argv, timeout=180, merge=True)
+                    rc2, out2, _ = _run(argv, timeout=180, merge=True, env=ntm_env(log))
                     combined = (out2 or "").strip()
                     ntm_result = {"ok": rc2 == 0, "exit_code": rc2, "path": ntm_path,
                                   "command": " ".join(argv), "output": combined}
                     log.append(f"ran NTM ({' '.join(argv)}) -> exit {rc2}")
+                    _NAT_CACHE["at"] = 0.0
                     # also after a failed or timed-out run: it may have set DROP already
                     guard = _ntm_guard_port(log, "after")
                     if guard:
@@ -4860,6 +4862,231 @@ def tls_expectations(tls, ann, hostname=None, ip_copy_ok=None, now=None):
     return checks
 
 
+# --- uplinks, NAT and IPv6 announcing (0.12.19) ---------------------------------
+# NTM picks the uplink with `awk '{print $5}'` over `ip route show default`. On
+# nexthop routes (`default nhid 7 via fe80::1 dev ens16`) that is the gateway:
+# an IPv6 gateway fails NTM's name check and IPv6 NAT is skipped without a word
+# (CH01, CZ01), an IPv4 one passes it and lands as `-o <ip>`; `metric 1024`
+# routes give "1024". `ip route get <public address>` asks the kernel for the
+# interface it really uses, in every route format, so the agent hands NTM that.
+_IFNAME_RE = re.compile(r"^[A-Za-z0-9._@-]{1,15}$")
+_ROUTE_PROBE = {"v4": ("-4", "1.1.1.1"), "v6": ("-6", "2606:4700:4700::1111")}
+NAT_BOOT_RULES = {"v4": "/etc/iptables/rules.v4", "v6": "/etc/iptables/rules.v6"}
+_NAT_CACHE = {"at": 0.0, "val": None}
+# nym-node's own TCP ports; clients reaching an announced IPv6 address need them there
+IPV6_NYM_PORTS = (1789, 9000, 8080)
+IPV6_BAD_FLAGS = {"temporary", "deprecated", "tentative", "dadfailed"}
+
+
+def parse_route_get_dev(text):
+    """The word after `dev` in `ip route get` output, or None."""
+    toks = (text or "").split()
+    for i, t in enumerate(toks[:-1]):
+        if t == "dev":
+            return toks[i + 1]
+    return None
+
+
+def _iface_exists(name):
+    return bool(name and _IFNAME_RE.match(name) and os.path.isdir("/sys/class/net/" + name))
+
+
+def detect_uplinks():
+    """{"v4": dev|None, "v6": dev|None}: the interface the kernel routes public
+    traffic out of. None where there is no route (or no such interface)."""
+    out = {}
+    for fam, (flag, probe) in _ROUTE_PROBE.items():
+        rc, o, _ = _run(["ip", flag, "-o", "route", "get", probe], timeout=5)
+        dev = parse_route_get_dev(o) if rc == 0 else None
+        out[fam] = dev if _iface_exists(dev) else None
+    return out
+
+
+def ntm_env(log=None):
+    """Environment for an NTM run with the uplinks set explicitly (see above).
+    A family without a detected uplink is left to NTM's own detection."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("NETWORK_DEVICE", "NETWORK_DEVICE_V4", "NETWORK_DEVICE_V6")}
+    up = detect_uplinks()
+    if up.get("v4"):
+        env["NETWORK_DEVICE_V4"] = up["v4"]
+    if up.get("v6"):
+        env["NETWORK_DEVICE_V6"] = up["v6"]
+    if log is not None:
+        log.append(f"NTM uplinks: IPv4 {up.get('v4') or 'NTM detects'}, "
+                   f"IPv6 {up.get('v6') or 'none / NTM detects'}")
+    return env
+
+
+def parse_masq_rules(text):
+    """Out-interfaces of POSTROUTING MASQUERADE rules, from `iptables -t nat -S
+    POSTROUTING` or a whole iptables-save file (nat table only). "*" = no -o."""
+    outs, table = [], None
+    for line in (text or "").splitlines():
+        l = line.strip()
+        if l.startswith("*"):
+            table = l[1:]
+            continue
+        if table not in (None, "nat") or not l.startswith("-A POSTROUTING "):
+            continue
+        f = l.split()
+        if "MASQUERADE" in f:
+            outs.append(f[f.index("-o") + 1] if "-o" in f[:-1] else "*")
+    return outs
+
+
+def parse_masq_nft(text):
+    """Out-interfaces of masquerade rules in `nft list chain ... nat POSTROUTING`."""
+    outs = []
+    for line in (text or "").splitlines():
+        if re.search(r"\bmasquerade\b", line):
+            m = re.search(r'\boifname\s+"?([^"\s]+)"?', line)
+            outs.append(m.group(1) if m else "*")
+    return outs
+
+
+def nat_findings(nat, ifaces):
+    """-> [{level: bad|warn|info, family, text}]. bad = clients lose that family."""
+    out = []
+
+    def add(level, fam, text):
+        out.append({"level": level, "family": fam, "text": text})
+
+    for fam, label in (("v4", "IPv4"), ("v6", "IPv6")):
+        f = (nat or {}).get(fam) or {}
+        up, live, boot = f.get("uplink"), f.get("live"), f.get("boot")
+        if live is None:
+            if up:
+                add("warn", fam, f"cannot read the {label} NAT rules ({f.get('error') or 'no output'})")
+            continue
+        if not f.get("readable"):
+            add("warn", fam, f"{'ip6tables' if fam == 'v6' else 'iptables'} cannot read the {label} "
+                             f"NAT chain (a rule written with nft directly?) — its save skips the "
+                             f"chain, so the boot rules miss it")
+        for o in sorted(set(live)):
+            if o != "*" and not o.endswith("+") and o not in ifaces:
+                add("warn", fam, f"{label} MASQUERADE on '{o}', which is not an interface "
+                                 f"(NTM uplink detection?)")
+        if not up:
+            continue
+        if up not in live and "*" not in live:
+            add("bad", fam, f"no {label} MASQUERADE on the uplink {up} — {label} exit traffic fails"
+                            + (f" (rules on: {', '.join(sorted(set(live)))})" if live else ""))
+            continue
+        if live.count(up) > 1:
+            add("info", fam, f"{live.count(up)} identical {label} MASQUERADE rules on {up}")
+        if boot is None:
+            add("warn", fam, f"{NAT_BOOT_RULES[fam]} missing — {label} NAT is gone after a reboot")
+        elif up not in boot and "*" not in boot:
+            add("warn", fam, f"{label} MASQUERADE on {up} is not in {NAT_BOOT_RULES[fam]} — "
+                             f"gone after a reboot")
+    persist = (nat or {}).get("persist")
+    if persist is not None and persist != "enabled":
+        add("warn", None, f"netfilter-persistent is {persist} — the saved rules are not loaded at boot")
+    return out
+
+
+def read_nat(max_age=120):
+    """NAT state for the status poll: per family the uplink, the live and the
+    saved MASQUERADE rules; plus findings. Cached: iptables on every poll is waste."""
+    if _NAT_CACHE["val"] is not None and time.time() - _NAT_CACHE["at"] < max_age:
+        return _NAT_CACHE["val"]
+    if not shutil.which("iptables"):
+        return None
+    up = detect_uplinks()
+    val = {}
+    for fam, tool, nft_fam in (("v4", "iptables", "ip"), ("v6", "ip6tables", "ip6")):
+        rc, o, e = _run([tool, "-t", "nat", "-S", "POSTROUTING"], timeout=10)
+        entry = {"uplink": up.get(fam), "readable": rc == 0, "live": None, "boot": None, "error": None}
+        if rc == 0:
+            entry["live"] = parse_masq_rules(o)
+        else:
+            entry["error"] = ((e or o or "").strip().splitlines() or [f"exit {rc}"])[-1][:200]
+            if shutil.which("nft"):
+                rc2, o2, _ = _run(["nft", "list", "chain", nft_fam, "nat", "POSTROUTING"], timeout=10)
+                if rc2 == 0:
+                    entry["live"] = parse_masq_nft(o2)
+        try:
+            with open(NAT_BOOT_RULES[fam]) as fh:
+                entry["boot"] = parse_masq_rules(fh.read())
+        except OSError:
+            pass
+        val[fam] = entry
+    rc, o, _ = _run(["systemctl", "is-enabled", "netfilter-persistent"], timeout=5)
+    val["persist"] = (o or "").strip() or None
+    try:
+        ifaces = set(os.listdir("/sys/class/net"))
+    except OSError:
+        ifaces = set()
+    val["issues"] = nat_findings(val, ifaces)
+    _NAT_CACHE.update(at=time.time(), val=val)
+    return val
+
+
+def parse_ipv6_addrs(text):
+    """`ip -6 -o addr show ...` -> [{addr, prefix, flags}]."""
+    out = []
+    for line in (text or "").splitlines():
+        m = re.search(r"\binet6\s+([0-9A-Fa-f:]+)/(\d+)\s+(.*)$", line)
+        if not m:
+            continue
+        flags = set(m.group(3).replace("\\", " ").split())
+        out.append({"addr": _canon_ip(m.group(1)), "prefix": int(m.group(2)),
+                    "flags": sorted(flags & (IPV6_BAD_FLAGS | {"dynamic", "mngtmpaddr", "noprefixroute"}))})
+    return out
+
+
+def ipv6_candidates(addrs):
+    """Addresses fit to announce: global, not temporary/deprecated/tentative."""
+    out = []
+    for a in addrs:
+        if not a.get("addr") or IPV6_BAD_FLAGS & set(a.get("flags") or []):
+            continue
+        ip = ipaddress.ip_address(a["addr"])
+        if ip.version == 6 and ip.is_global:
+            out.append(a["addr"])
+    return out
+
+
+def ipv6_listen_gaps(ss_text, ports=IPV6_NYM_PORTS):
+    """TCP ports from `ports` with no listener that accepts IPv6 (`[::]`, `*` or a
+    specific IPv6 address) in `ss -H -lnt` output."""
+    v6_ok = set()
+    for line in (ss_text or "").splitlines():
+        f = line.split()
+        if len(f) < 4:
+            continue
+        local = next((x for x in f if re.match(r"^(\*|\[[^\]]*\]|[0-9.]+|[0-9A-Fa-f:]+%?\S*):\d+$", x)), None)
+        if not local:
+            continue
+        addr, _, port = local.rpartition(":")
+        if port.isdigit() and (addr == "*" or addr.startswith("[")) and not addr.startswith("[::ffff:"):
+            v6_ok.add(int(port))
+    return [p for p in ports if p not in v6_ok]
+
+
+def ipv6_plan():
+    """What adding an IPv6 address to the announcement would use: the IPv6
+    uplink, its candidate addresses and nym-node ports not open on IPv6."""
+    up = detect_uplinks().get("v6")
+    if not up:
+        return {"uplink": None, "candidates": [], "listen_gaps": [],
+                "problem": "no IPv6 route (ip -6 route get finds no uplink)"}
+    rc, o, _ = _run(["ip", "-6", "-o", "addr", "show", "dev", up, "scope", "global"], timeout=5)
+    cands = ipv6_candidates(parse_ipv6_addrs(o)) if rc == 0 else []
+    rc, o2, _ = _run(["ss", "-H", "-lnt"], timeout=10)
+    gaps = ipv6_listen_gaps(o2) if rc == 0 else list(IPV6_NYM_PORTS)
+    problem = None
+    if not cands:
+        problem = f"no stable global IPv6 address on {up}"
+    elif len(cands) > 1:
+        problem = f"several global IPv6 addresses on {up} ({', '.join(cands)}) — pick one with ipv6"
+    elif gaps:
+        problem = (f"nym-node does not listen on IPv6 for tcp/{', tcp/'.join(map(str, gaps))} "
+                   f"(bound to an IPv4 address?) — fix the bind addresses in config.toml first")
+    return {"uplink": up, "candidates": cands, "listen_gaps": gaps, "problem": problem}
+
+
 # --- nym-bridge upgrade (nginx HTTPS -> 8443, bridge 0.4.x, NTM host firewall) ----
 # Nym's "Bridges Upgrade & Implementation Guide", run headless per node:
 #   nginx   setup-nginx-proxy-wss.sh with HTTPS_PORT (frees 443 for the bridge)
@@ -5059,7 +5286,8 @@ def log_since(offset):
 def base_env(**extra):
     env = {k: v for k, v in os.environ.items()
            if k not in ("ENV_FILE", "HTTPS_PORT", "HOSTNAME", "EMAIL", "SSH_CONNECTION",
-                        "PUBLIC_IP", "PUBLIC_IPV6", "NYM_NODE", "MODE")}
+                        "PUBLIC_IP", "PUBLIC_IPV6", "NYM_NODE", "MODE",
+                        "NETWORK_DEVICE", "NETWORK_DEVICE_V4", "NETWORK_DEVICE_V6")}
     env.update(HOME="/root", DEBIAN_FRONTEND="noninteractive", NEEDRESTART_MODE="l",
                PATH=P.get("path") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     env.update(extra)
@@ -5401,8 +5629,14 @@ def ensure_agent_rule(when):
 def step_ntm():
     # NTM finishes with `-P INPUT DROP`; the agent port is not in its list
     ensure_agent_rule("before")
+    # the uplinks the kernel really routes through (agent: detect_uplinks); NTM's
+    # own detection misreads nexthop routes
+    up = P.get("uplinks") or {}
+    extra = {k: v for k, v in (("NETWORK_DEVICE_V4", up.get("v4")),
+                               ("NETWORK_DEVICE_V6", up.get("v6"))) if v}
+    log("NTM uplinks: " + (", ".join("%s=%s" % kv for kv in sorted(extra.items())) or "left to NTM"))
     rc = run_logged(["bash", P["scripts"]["ntm"], "configure_network_firewall"],
-                    base_env(), fresh_dir("ntm-cwd"), 900)
+                    base_env(**extra), fresh_dir("ntm-cwd"), 900)
     if ensure_agent_rule("after"):
         # NTM saved the rules before we re-added ours: save again the same way it does
         for tool, path in (("iptables-save", "/etc/iptables/rules.v4"),):
@@ -5621,6 +5855,7 @@ def _bridge_checks(https_port, state=None, hostname=None):
 
     host_ok = host if host and _LANDING_HOST_RE.match(host) else None
     checks += tls_expectations(read_tls(), read_announcement(), host_ok, _landing_ip_copy_ok(host_ok))
+    checks += nat_checks(read_nat(max_age=0))
     return checks, sorted(f"{pr}/{po} {p}" for (pr, po, p) in listeners
                           if p in ("nginx", "nym-bridge"))
 
@@ -5638,6 +5873,25 @@ def _bridge_port(v, default=8443):
     return v
 
 
+def nat_checks(nat):
+    """NAT on the uplinks as bridge checks: IPv4 gates (the exit is dead without
+    it), IPv6 and the boot rules are reported only."""
+    if nat is None:
+        return []
+    checks = []
+    for fam, label in (("v4", "IPv4"), ("v6", "IPv6")):
+        up = (nat.get(fam) or {}).get("uplink")
+        if not up:
+            continue
+        bad = [i["text"] for i in nat.get("issues") or [] if i["family"] == fam and i["level"] == "bad"]
+        checks.append({"name": f"{label} NAT on the uplink {up}", "ok": not bad,
+                       "gate": fam == "v4", "detail": "; ".join(bad)})
+    warns = [i["text"] for i in nat.get("issues") or [] if i["level"] == "warn"]
+    checks.append({"name": "NAT rules readable and saved for reboot", "ok": not warns,
+                   "gate": False, "detail": "; ".join(warns)})
+    return checks
+
+
 def act_bridge_status(params):
     """Read-only: what listens where, service health, and the last upgrade run."""
     https_port = _bridge_port(params.get("https_port"))
@@ -5652,6 +5906,7 @@ def act_bridge_status(params):
     return {"ok": True, "kind": "bridge", "agent_port": PORT, "https_port": https_port,
             "nginx_listen": listen, "nginx_foreign_443": foreign,
             "tls": read_tls(), "announcement": read_announcement(),
+            "nat": read_nat(max_age=0), "ipv6": ipv6_plan(),
             "bridge_version": _bridge_version(), "nym": read_nym(),
             "listeners": listeners, "checks": checks,
             "passed": all(c["ok"] for c in checks if c["gate"]),
@@ -5743,7 +5998,7 @@ def act_bridge_upgrade(params):
                       "work_dir": BRIDGE_DIR, "hostname": host, "email": email,
                       "https_port": https_port, "agent_port": PORT, "webroot": WEBROOT,
                       "steps": steps, "scripts": staged, "node_cfg": node_cfg,
-                      "ip_cert": LEGO_IP_CERT, **tls}
+                      "ip_cert": LEGO_IP_CERT, "uplinks": detect_uplinks(), **tls}
         with open(BRIDGE_RUNNER, "w") as f:
             f.write(render_bridge_runner(run_params))
         os.chmod(BRIDGE_RUNNER, 0o700)
@@ -5768,7 +6023,8 @@ def act_bridge_upgrade(params):
         return bad("systemd-run failed: " + ((err or out or "").strip() or f"exit {rc}"))
     return {"ok": True, "kind": "bridge", "started": True, "steps": steps,
             "node_cfg": node_cfg, "unit": BRIDGE_UNIT,
-            "announce_ips": tls.get("announce_ips"), "nym_id": tls.get("nym_id")}
+            "announce_ips": tls.get("announce_ips"), "nym_id": tls.get("nym_id"),
+            "added_ipv6": tls.get("added_ipv6")}
 
 
 # ExecStart flags that set what the announce step writes into config.toml: on the
@@ -5809,8 +6065,31 @@ def _tls_run_params(params, registry_id, announce):
     if len(v4) != 1 or len(v6) > 1:
         return None, (f"the node announces {', '.join(ips)}; the IP certificate step handles one "
                       f"IPv4 and at most one IPv6 address")
+    added = None
+    if params.get("add_ipv6"):
+        if v6:
+            return None, f"the node already announces the IPv6 address {v6[0]}"
+        if not announce:
+            return None, "add_ipv6 needs the announce step"
+        plan = ipv6_plan()
+        want = params.get("ipv6")
+        if want:
+            want = _canon_ip(want) if isinstance(want, str) else None
+            if not want or want not in plan["candidates"]:
+                return None, (f"ipv6 {params.get('ipv6')} is not a stable global address on "
+                              f"{plan['uplink'] or 'the IPv6 uplink'} "
+                              f"(candidates: {', '.join(plan['candidates']) or 'none'})")
+            if plan["listen_gaps"]:
+                return None, (f"cannot add IPv6: nym-node does not listen on IPv6 for "
+                              f"tcp/{', tcp/'.join(map(str, plan['listen_gaps']))} — fix the bind "
+                              f"addresses in config.toml first")
+        elif plan["problem"]:
+            return None, "cannot add IPv6: " + plan["problem"]
+        added = want or plan["candidates"][0]
+        v6 = [added]
+        ips = v4 + v6
     run = {"public_ip": pub, "public_ipv6": v6[0] if v6 else None, "announce_ips": ips,
-           "nym_id": nym_id, "nym_cfg": cfg, "nym_service": svc}
+           "nym_id": nym_id, "nym_cfg": cfg, "nym_service": svc, "added_ipv6": added}
     if announce:
         binary = _binary_from_execstart(cmd)
         if not binary or not os.path.isabs(binary) or not os.access(binary, os.X_OK):

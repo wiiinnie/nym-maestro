@@ -581,5 +581,171 @@ check("upstream: announce has no script and is skipped", "announce" not in br.UP
 check("rollout: default steps are the TLS upgrade, bridge only on request",
       br.DEFAULT_STEPS == ("nginx", "announce", "ntm"))
 
+# --- 0.12.19: uplinks, NAT, adding IPv6 ------------------------------------------
+check("uplink: plain route -> dev",
+      agent.parse_route_get_dev("1.1.1.1 via 192.0.2.1 dev eth0 src 192.0.2.10 uid 0\n    cache") == "eth0")
+check("uplink: v6 nexthop route (CH01) -> the interface, not the gateway",
+      agent.parse_route_get_dev("2606:4700:4700::1111 from :: via fe80::1 dev ens16 proto static "
+                                "src 2001:db8::5 metric 1024 pref medium") == "ens16")
+check("uplink: nothing after dev -> None", agent.parse_route_get_dev("unreachable dev") is None)
+NAT_S = "-P POSTROUTING ACCEPT\n-A POSTROUTING -o eth0 -j MASQUERADE\n-A POSTROUTING -o eth0 -j MASQUERADE\n"
+check("nat: -S output -> out-interfaces", agent.parse_masq_rules(NAT_S) == ["eth0", "eth0"])
+SAVE = ("*filter\n:INPUT DROP [0:0]\n-A POSTROUTING -o bogus -j MASQUERADE\nCOMMIT\n"
+        "*nat\n:POSTROUTING ACCEPT [0:0]\n-A POSTROUTING -s 10.0.0.0/8 -j MASQUERADE\n"
+        "-A POSTROUTING -o ens16 -j MASQUERADE\nCOMMIT\n")
+check("nat: rules file -> only the nat table, no -o = '*'", agent.parse_masq_rules(SAVE) == ["*", "ens16"])
+NFT = ('table ip6 nat {\n  chain POSTROUTING { # handle 4\n    type nat hook postrouting priority srcnat;\n'
+       '    oifname "ens16" masquerade # handle 5\n'
+       '    oifname "ens16" counter packets 0 bytes 0 masquerade # handle 6\n  }\n}\n')
+check("nat: nft chain (ES01) -> both rules", agent.parse_masq_nft(NFT) == ["ens16", "ens16"])
+
+
+def nat(v4=None, v6=None, persist="enabled"):
+    base = {"uplink": "eth0", "readable": True, "live": ["eth0"], "boot": ["eth0"], "error": None}
+    return {"v4": dict(base, **(v4 or {})), "v6": dict(base, **(v6 or {})), "persist": persist}
+
+
+IF = {"lo", "eth0", "nymwg", "nymtun0"}
+check("nat findings: healthy node -> nothing", agent.nat_findings(nat(), IF) == [])
+f = agent.nat_findings(nat(v6={"live": [], "boot": []}), IF)
+check("nat findings: IPv6 uplink without MASQUERADE (CH01) -> bad for v6",
+      [(i["level"], i["family"]) for i in f] == [("bad", "v6")])
+f = agent.nat_findings(nat(v4={"live": ["192.0.2.1"], "boot": ["192.0.2.1"]}), IF)
+check("nat findings: MASQUERADE on a gateway IP (NTM v4 nexthop) -> warn + bad",
+      {(i["level"], i["family"]) for i in f} == {("warn", "v4"), ("bad", "v4")}
+      and any("not an interface" in i["text"] for i in f))
+f = agent.nat_findings(nat(v6={"readable": False, "live": ["eth0", "eth0"], "boot": []}), IF)
+check("nat findings: unreadable chain via nft (ES01) -> warn unreadable + not in boot rules, no bad",
+      not any(i["level"] == "bad" for i in f) and any("cannot read" in i["text"] for i in f)
+      and any("not in /etc/iptables/rules.v6" in i["text"] for i in f))
+f = agent.nat_findings(nat(v4={"live": ["eth0"] * 4, "boot": ["eth0"] * 4}), IF)
+check("nat findings: duplicates are info only", [i["level"] for i in f] == ["info"])
+f = agent.nat_findings(nat(v6={"uplink": None, "live": [], "boot": []}), IF)
+check("nat findings: no IPv6 uplink -> no IPv6 finding", f == [])
+f = agent.nat_findings(nat(v4={"boot": None}, persist="disabled"), IF)
+check("nat findings: no rules file and boot loader off -> two warnings",
+      sorted(i["level"] for i in f) == ["warn", "warn"])
+f = agent.nat_findings(nat(v4={"live": ["eth+"], "boot": ["eth+"]}), IF)
+check("nat findings: a wildcard interface is not 'not an interface'",
+      not any("not an interface" in i["text"] for i in f))
+nc = {c["name"]: c for c in agent.nat_checks(dict(nat(v6={"live": [], "boot": []}),
+                                                  issues=agent.nat_findings(nat(v6={"live": [], "boot": []}), IF)))}
+check("nat checks: IPv4 gates, missing IPv6 NAT reported without gating",
+      nc["IPv4 NAT on the uplink eth0"]["ok"] and nc["IPv4 NAT on the uplink eth0"]["gate"]
+      and not nc["IPv6 NAT on the uplink eth0"]["ok"] and not nc["IPv6 NAT on the uplink eth0"]["gate"])
+
+ADDR = """2: eth0    inet6 2a01:4f9:c012:1::1/64 scope global \\       valid_lft forever preferred_lft forever
+2: eth0    inet6 2a01:4f9:c012:1:aaaa::5/64 scope global temporary dynamic \\       valid_lft 3000sec preferred_lft 1000sec
+2: eth0    inet6 2a01:4f9:c012:1::99/64 scope global deprecated \\       valid_lft forever preferred_lft 0sec
+2: eth0    inet6 2001:db8::7/64 scope global \\       valid_lft forever preferred_lft forever
+"""
+check("ipv6: candidates skip temporary, deprecated and non-global addresses",
+      agent.ipv6_candidates(agent.parse_ipv6_addrs(ADDR)) == ["2a01:4f9:c012:1::1"])
+check("ipv6: a SLAAC address (dynamic, not temporary) is a candidate",
+      agent.ipv6_candidates(agent.parse_ipv6_addrs(
+          "2: ens3    inet6 2a02:c206:1::1/64 scope global dynamic mngtmpaddr noprefixroute \\ valid_lft 86000sec")) == ["2a02:c206:1::1"])
+SS = ("LISTEN 0 4096 [::]:1789 [::]:*\nLISTEN 0 4096 *:8080 *:*\n"
+      "LISTEN 0 4096 0.0.0.0:9000 0.0.0.0:*\n")
+check("ipv6: listener gaps -> port bound to IPv4 only", agent.ipv6_listen_gaps(SS) == [9000])
+check("ipv6: all on [::] -> no gaps",
+      agent.ipv6_listen_gaps(SS.replace("0.0.0.0:9000", "[::]:9000")) == [])
+
+# add_ipv6 in the run params
+CFG4 = CFG.replace("    '2001:DB8::1',\n", "")
+(NODES / "xx01" / "config" / "config.toml").write_text(CFG4)
+EXEC[0] = f"{NYMBIN} run --id xx01"
+agent._read_execstart = lambda svc: ("/etc/systemd/system/nym-node.service", "", EXEC[0])
+agent.resolve_service = lambda: "nym-node.service"
+_plan = agent.ipv6_plan
+PLAN = {"uplink": "eth0", "candidates": ["2a01:4f9:c012:1::1"], "listen_gaps": [], "problem": None}
+agent.ipv6_plan = lambda: dict(PLAN)
+run, err = agent._tls_run_params({"public_ip": "192.0.2.10", "add_ipv6": True}, "xx01", True)
+check("add_ipv6: the uplink address joins the announcement and the certificate",
+      err is None and run["announce_ips"] == ["192.0.2.10", "2a01:4f9:c012:1::1"]
+      and run["public_ipv6"] == "2a01:4f9:c012:1::1" and run["added_ipv6"] == "2a01:4f9:c012:1::1")
+run, err = agent._tls_run_params({"public_ip": "192.0.2.10"}, "xx01", True)
+check("add_ipv6: without the flag nothing is added", err is None and run["announce_ips"] == ["192.0.2.10"]
+      and run["added_ipv6"] is None)
+_, err = agent._tls_run_params({"public_ip": "192.0.2.10", "add_ipv6": True}, "xx01", False)
+check("add_ipv6: refused without the announce step", "announce step" in (err or ""))
+PLAN.update(problem="nym-node does not listen on IPv6 for tcp/9000", listen_gaps=[9000])
+_, err = agent._tls_run_params({"public_ip": "192.0.2.10", "add_ipv6": True}, "xx01", True)
+check("add_ipv6: refused when nym-node does not listen on IPv6", "listen on IPv6" in (err or ""))
+PLAN.update(candidates=["2a01:4f9:c012:1::1", "2a01:4f9:c012:1::2"], listen_gaps=[],
+            problem="several global IPv6 addresses")
+_, err = agent._tls_run_params({"public_ip": "192.0.2.10", "add_ipv6": True}, "xx01", True)
+check("add_ipv6: several candidates and none chosen -> refused", "several" in (err or ""))
+run, err = agent._tls_run_params({"public_ip": "192.0.2.10", "add_ipv6": True,
+                                  "ipv6": "2a01:4f9:c012:1:0::2"}, "xx01", True)
+check("add_ipv6: an explicitly chosen candidate is used (canonical form)",
+      err is None and run["added_ipv6"] == "2a01:4f9:c012:1::2")
+_, err = agent._tls_run_params({"public_ip": "192.0.2.10", "add_ipv6": True,
+                                "ipv6": "2a01:4f9:c012:1::77"}, "xx01", True)
+check("add_ipv6: a chosen address that is not on the uplink is refused", "candidates" in (err or ""))
+(NODES / "xx01" / "config" / "config.toml").write_text(CFG)
+_, err = agent._tls_run_params({"public_ip": "192.0.2.10", "add_ipv6": True}, "xx01", True)
+check("add_ipv6: a node that already announces IPv6 is refused", "already announces" in (err or ""))
+agent.ipv6_plan = _plan
+agent._read_execstart, agent.resolve_service = _orig
+
+# NTM gets the uplinks
+_r, _ie = agent._run, agent._iface_exists
+agent._iface_exists = lambda name: name in ("lo", "eth0")   # no /sys/class/net on macOS
+agent._run = lambda cmd, timeout=6, merge=False, env=None: (
+    (0, "1.1.1.1 via 192.0.2.1 dev lo src 192.0.2.10", "") if "-4" in cmd else (2, "", "unreachable"))
+os.environ["NETWORK_DEVICE"] = "stale0"
+lg = []
+env = agent.ntm_env(lg)
+check("ntm env: detected uplink set, no v6 route -> left to NTM, stale NETWORK_DEVICE dropped",
+      env.get("NETWORK_DEVICE_V4") == "lo" and "NETWORK_DEVICE_V6" not in env
+      and "NETWORK_DEVICE" not in env and "IPv4 lo" in lg[0])
+del os.environ["NETWORK_DEVICE"]
+agent._run, agent._iface_exists = _r, _ie
+RT = agent.BRIDGE_RUNNER_TEMPLATE
+check("runner: NTM gets NETWORK_DEVICE_V4/V6 from the agent's detection, inherited ones stripped",
+      'P.get("uplinks")' in RT and "NETWORK_DEVICE_V6" in RT
+      and '"NETWORK_DEVICE", "NETWORK_DEVICE_V4", "NETWORK_DEVICE_V6")}' in RT)
+check("agent: NTM in act_upgrade runs with ntm_env", "env=ntm_env(log)" in Path(agent.__file__).read_text())
+
+# outside view of an added IPv6 address
+closed6 = br.external_checks(node, 8443, None, _tcp=lambda ip, p: not (":" in ip and p == 1789),
+                             _get=get_ok, _tls=tls_good, announced=["192.0.2.10", "2a01:4f9:c012:1::1"],
+                             _have_v6=lambda: True)
+c = {x["name"]: x for x in closed6}
+check("external: IPv6 tcp ports are checked and gate when this machine has IPv6",
+      not c["[2a01:4f9:c012:1::1] tcp/1789 reachable"]["ok"] and not br.gates_pass(closed6)
+      and c["[2a01:4f9:c012:1::1] tcp/9001 reachable"]["ok"])
+
+# rollout --add-ipv6 per node
+class A:
+    add_ipv6, ipv6, check, force, https_port = True, None, False, False, 8443
+    email, steps = "ops@example.org", ["nginx", "announce"]
+
+
+_pre, _ex = br.preflight, br.agent_exec
+calls = []
+br.agent_exec = lambda ctx, n, action, params=None, timeout=40: calls.append((action, params)) or {"ok": False, "error": "stop here"}
+ST = {"ok": True, "passed": True, "checks": [], "listeners": [],
+      "announcement": {"ips": ["192.0.2.10"]}, "ipv6": dict(PLAN, candidates=["2a01:4f9:c012:1::1"], problem=None)}
+br.preflight = lambda ctx, n, port: (dict(ST), None)
+r = br.run_node(None, node, A, {})
+started = [p for a, p in calls if a == "bridge_upgrade"]
+check("rollout add-ipv6: passing checks do not skip the run, params carry the address",
+      started and started[0]["add_ipv6"] is True and started[0]["ipv6"] == "2a01:4f9:c012:1::1")
+calls.clear()
+br.preflight = lambda ctx, n, port: (dict(ST, announcement={"ips": ["192.0.2.10", "2001:db8::1"]}), None)
+r = br.run_node(None, node, A, {})
+check("rollout add-ipv6: a node that already announces IPv6 is skipped as ok",
+      r["ok"] and "already announces" in r["note"] and not calls)
+br.preflight = lambda ctx, n, port: (dict(ST, ipv6={"problem": "no IPv6 route", "candidates": []}), None)
+r = br.run_node(None, node, A, {})
+check("rollout add-ipv6: a node without a usable address is skipped with the reason",
+      r["ok"] and "no IPv6 route" in r["note"] and not calls)
+A.check = True
+br.preflight = lambda ctx, n, port: (dict(ST), None)
+r = br.run_node(None, node, A, {})
+check("rollout add-ipv6 --check: shows the address, starts nothing", r["note"] == "would add 2a01:4f9:c012:1::1" and not calls)
+br.preflight, br.agent_exec = _pre, _ex
+
 print(f"\n{ok} passed, {fail} failed")
 sys.exit(1 if fail else 0)

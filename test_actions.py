@@ -261,7 +261,9 @@ def _ntm_case(rules=(), policy="ACCEPT", ufw=False, read_fails=False, ntm_rc=0,
     boot = Path(_g_dir) / "rules.v4"
     boot.write_text("*filter\n:INPUT ACCEPT [0:0]\n-A INPUT -i lo -j ACCEPT\nCOMMIT\n")
 
-    def run(cmd, timeout=6, merge=False):
+    def run(cmd, timeout=6, merge=False, env=None):
+        if cmd[:2] == ["ip", "-4"]:
+            return 0, "1.1.1.1 via 192.0.2.1 dev eth0 src 192.0.2.10", ""
         if cmd[0] == "ufw":
             return 0, "Status: active" if ufw and not fw["ran"] else "Status: inactive", ""
         if cmd[:3] == ["iptables", "-S", "INPUT"]:
@@ -274,7 +276,7 @@ def _ntm_case(rules=(), policy="ACCEPT", ufw=False, read_fails=False, ntm_rc=0,
             fw["rules"].insert(int(cmd[3]) - 1, "-A INPUT " + " ".join(cmd[4:]))
             return 0, "", ""
         if cmd[0].endswith("network_tunnel_manager.sh"):
-            fw.update(ran=True, policy="DROP", at_ntm=list(fw["rules"]))
+            fw.update(ran=True, policy="DROP", at_ntm=list(fw["rules"]), env=env)
             if ntm_drops_rule:
                 fw["rules"] = [r for r in fw["rules"] if "8484" not in r]
             return ntm_rc, "ntm output", ""
@@ -293,7 +295,13 @@ try:
     agent.PM_RULES_FILES = (("iptables", str(Path(_g_dir) / "rules.v4")),)
     agent.CERTDIR, agent.PM_FIREWALL, agent.PORT = _g_dir, True, 8484
 
+    _ie = agent._iface_exists
+    agent._iface_exists = lambda name: name == "eth0"     # no /sys/class/net on macOS
     _r, _fw, _boot = _ntm_case()
+    agent._iface_exists = _ie
+    check("NTM: runs with the kernel's uplink as NETWORK_DEVICE_V4, no IPv6 route -> not set",
+          (_fw.get("env") or {}).get("NETWORK_DEVICE_V4") == "eth0"
+          and "NETWORK_DEVICE_V6" not in (_fw.get("env") or {}))
     check("NTM: missing agent-port rule is added BEFORE NTM sets DROP",
           _r["ok"] and _g_rule in _fw["at_ntm"] and _fw["policy"] == "DROP")
     check("NTM: the rule is saved to the boot rules, rest untouched",
