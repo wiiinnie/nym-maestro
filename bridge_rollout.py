@@ -27,6 +27,16 @@ fetch them themselves, so all nodes run identical bytes.
   .venv/bin/python bridge_rollout.py --email you@example.org --nodes DE01
   .venv/bin/python bridge_rollout.py --email you@example.org --all
 
+  .venv/bin/python bridge_rollout.py --check --add-ipv6 --all  # which IPv6 each node would add
+  .venv/bin/python bridge_rollout.py --email you@example.org --add-ipv6 --nodes DE01
+
+--add-ipv6 (agent >= 0.12.19, default steps nginx,announce): a node that announces
+only its IPv4 address also announces the stable global IPv6 address of its IPv6
+uplink. The IP certificate must cover it first (Let's Encrypt reaches tcp/80 over
+IPv6, else the nginx step fails and is rolled back) and nym-node must listen on
+IPv6; nodes that already announce IPv6, or have no usable address, are skipped.
+nym-node restarts on every node that changes.
+
 Stops at the first node that fails (use --continue-on-error to keep going).
 """
 import argparse
@@ -67,6 +77,11 @@ DEFAULT_STEPS = ("nginx", "announce", "ntm")
 # the backup's absolute symlinks under Python 3.14 — BG01, 2026-12-18)
 MIN_AGENT = (0, 12, 18)
 MIN_AGENT_ANNOUNCE = MIN_AGENT
+# 0.12.19: add_ipv6 (and bridge_status reports ipv6 / nat)
+MIN_AGENT_IPV6 = (0, 12, 19)
+IPV6_STEPS = ("nginx", "announce")
+# nym-node ports a client needs on an announced IPv6 address, plus nginx 80/9001
+IPV6_TCP_PORTS = (80, 9001, 8080, 1789, 9000)
 WSS_PORT = 9001
 HOME = Path(os.environ.get("MAESTRO_BRIDGE_DIR") or (Path.home() / ".nym-maestro" / "bridge"))
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,}$")
@@ -293,6 +308,10 @@ def external_checks(node, https_port, landing_sha=None, _tcp=tcp_open, _get=None
         else:
             add(f"IPv6 {v6[0]} checked from here", False,
                 "this machine has no IPv6 route — not checked from outside", gate=False)
+    for addr in addrs[1:]:
+        for port in IPV6_TCP_PORTS:
+            add(f"[{addr}] tcp/{port} reachable", _tcp(addr, port),
+                "closed over IPv6 from here — node or provider firewall, or nym-node bound to IPv4")
     for addr in addrs:
         for port in (https_port, WSS_PORT):
             p = _tls(addr, port)
@@ -404,7 +423,27 @@ def run_node(ctx, node, args, scripts):
         return res
 
     landing_sha = (st.get("state") or {}).get("landing_sha_before")
-    if args.check or (st.get("passed") and not args.force):
+    add_v6 = None
+    if args.add_ipv6:
+        have = [a for a in (st.get("announcement") or {}).get("ips") or [] if ":" in a]
+        plan = st.get("ipv6") or {}
+        if have:
+            say(f"  already announces IPv6 {have[0]} — nothing to add")
+            res.update(ok=True, note=f"already announces {have[0]}")
+            return res
+        if args.ipv6:
+            add_v6 = args.ipv6
+        elif plan.get("problem"):
+            say(f"  {C['y']}! not adding IPv6: {plan['problem']}{C['0']}")
+            res.update(ok=True, note="IPv6 skipped: " + plan["problem"])
+            return res
+        else:
+            add_v6 = plan["candidates"][0]
+        say(f"  IPv6 to add: {add_v6} (uplink {plan.get('uplink')})")
+        if args.check:
+            res.update(ok=True, note=f"would add {add_v6}")
+            return res
+    if args.check or (st.get("passed") and not args.force and not add_v6):
         if not args.check:
             say("  node-side checks already pass — skipping the steps (use --force to re-run them)")
             res["skipped_steps"] = True
@@ -414,6 +453,8 @@ def run_node(ctx, node, args, scripts):
                   "https_port": args.https_port, "steps": args.steps,
                   "node_id": node.get("node_id"), "public_ip": node["ip"],
                   "scripts": {s: scripts[s] for s in args.steps if s in scripts}}
+        if add_v6:
+            params.update(add_ipv6=True, ipv6=add_v6)
         try:
             started = agent_exec(ctx, node, "bridge_upgrade", params, timeout=90)
         except AgentError as e:
@@ -510,7 +551,12 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true", help="read-only: validate, change nothing")
     ap.add_argument("--email", default=os.environ.get("MAESTRO_ACME_EMAIL", ""),
                     help="contact address for certbot (or env MAESTRO_ACME_EMAIL)")
-    ap.add_argument("--steps", default=",".join(DEFAULT_STEPS),
+    ap.add_argument("--add-ipv6", action="store_true",
+                    help="also announce the node's IPv6 address (default steps then: "
+                         + ",".join(IPV6_STEPS) + ")")
+    ap.add_argument("--ipv6", help="with --add-ipv6 and exactly one node: the address to add, "
+                                   "when the uplink has several")
+    ap.add_argument("--steps", default=None,
                     help="subset of " + ",".join(STEPS) + " (default: " + ",".join(DEFAULT_STEPS)
                          + "; always run in that order)")
     ap.add_argument("--https-port", type=int, default=8443)
@@ -522,15 +568,25 @@ def main(argv=None):
     ap.add_argument("--maestro", default=os.environ.get("MAESTRO_URL", "http://127.0.0.1:7766"))
     args = ap.parse_args(argv)
 
+    if args.steps is None:
+        args.steps = ",".join(IPV6_STEPS if args.add_ipv6 else DEFAULT_STEPS)
     args.steps = [s for s in STEPS if s in {x.strip() for x in args.steps.split(",")}]
     if not args.steps:
         raise SystemExit("--steps: nothing left (choose from " + ",".join(STEPS) + ")")
+    if args.add_ipv6 and not {"nginx", "announce"} <= set(args.steps):
+        raise SystemExit("--add-ipv6 needs the nginx and announce steps (the certificate first)")
+    if args.ipv6 and not args.add_ipv6:
+        raise SystemExit("--ipv6 only together with --add-ipv6")
     if not args.check and not EMAIL_RE.match(args.email or ""):
         raise SystemExit("--email is required for a real run (certbot contact address)")
 
     nodes = pick_nodes(fetch_nodes(args.maestro), args)
     ctx = mtls_context()
+    if args.ipv6 and len(nodes) != 1:
+        raise SystemExit("--ipv6 names one address, so it needs exactly one node (--nodes XX01)")
     need = MIN_AGENT_ANNOUNCE if "announce" in args.steps and not args.check else MIN_AGENT
+    if args.add_ipv6:
+        need = MIN_AGENT_IPV6
     old = [n["name"] for n in nodes
            if version_tuple((n.get("status") or {}).get("agent_version")) < need]
     if old:
@@ -545,7 +601,9 @@ def main(argv=None):
         say(f"\nAbout to run [{', '.join(args.steps)}] with HTTPS on {args.https_port} on "
             f"{len(nodes)} node(s), one after the other:\n  " + ", ".join(n["name"] for n in nodes))
         say("Each node's nginx restarts" + (", nym-bridge restarts" if "bridge" in args.steps else "")
-            + (", and nym-node restarts only where the announce step has to change the WSS "
+            + (", and nym-node restarts on every node that gets an IPv6 address added "
+               "(can take minutes on a busy gateway)" if args.add_ipv6 else
+               ", and nym-node restarts only where the announce step has to change the WSS "
                "announcement (can take minutes on a busy gateway)"
                if "announce" in args.steps else "; nym-node is not restarted") + ".")
         if not args.yes and input("Type 'yes' to start: ").strip().lower() != "yes":
@@ -562,7 +620,8 @@ def main(argv=None):
 
     say(f"\n{C['b']}Summary{C['0']}")
     for r in results:
-        say(f"  {mark(r['ok'])} {r['name']:6} " + ("ok" if r["ok"] else r.get("error", "failed")))
+        say(f"  {mark(r['ok'])} {r['name']:6} " + ((r.get("note") or "ok") if r["ok"]
+                                                   else r.get("error", "failed")))
     todo = [n["name"] for n in nodes[len(results):]]
     if todo:
         say("  not attempted: " + ", ".join(todo))

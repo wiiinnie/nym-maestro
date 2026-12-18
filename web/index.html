@@ -2577,6 +2577,23 @@ function tlsPill(n){
   p.title = iss.map(i => i.tip).join('\n');
   return p;
 }
+// NAT on the uplinks (agent >= 0.12.19): findings come from the agent
+// (nat_findings); bad = a family's exit traffic fails, warn = lost on reboot/unreadable
+function natIssues(n){
+  const t = n.status && n.status.nat;
+  return (t && t.issues || []).filter(i => i.level === 'bad' || i.level === 'warn');
+}
+function natPill(n){
+  const iss = natIssues(n);
+  if(!iss.length) return null;
+  const bad = iss.some(i => i.level === 'bad');
+  const fam = (iss.find(i => i.level === 'bad') || iss[0]).family;
+  const p = el('span', 'pill ' + (bad ? 'bad' : 'warn'),
+    (bad ? 'no ' : '') + (fam === 'v6' ? 'IPv6 ' : fam === 'v4' ? 'IPv4 ' : '') + 'NAT');
+  p.style.whiteSpace = 'nowrap';
+  p.title = iss.map(i => i.text).join('\n');
+  return p;
+}
 
 // fleet-wide totals above the table — ALWAYS over all nodes, never the selection
 function renderFleetSummary(){
@@ -2646,6 +2663,23 @@ function renderFleetSummary(){
       : 'No certificate data yet (agent >= 0.12.17)');
   if(tlsKnown && ipCerts < nodes.length) ic.querySelector('.fs-val').style.color = 'var(--warn)';
   box.append(ic);
+  let natBad = 0, natWarn = 0, natKnown = 0;
+  nodes.forEach(n => {
+    if(!(n.status && n.status.nat)) return;
+    natKnown++;
+    const iss = natIssues(n);
+    if(iss.some(i => i.level === 'bad')) natBad++;
+    else if(iss.length) natWarn++;
+  });
+  const na = item('NAT issues', natKnown ? String(natBad + natWarn) : '—',
+    natKnown
+      ? natBad + ' node(s) without NAT on an uplink (that family\'s exit traffic fails) · ' + natWarn
+        + ' with NAT that is unreadable or missing from the boot rules · ' + natKnown + ' of '
+        + nodes.length + ' reporting'
+      : 'No NAT data yet (agent >= 0.12.19)');
+  if(natBad > 0) na.querySelector('.fs-val').style.color = 'var(--danger)';
+  else if(natWarn > 0) na.querySelector('.fs-val').style.color = 'var(--warn)';
+  box.append(na);
 }
 
 function renderTable(){
@@ -2740,6 +2774,8 @@ function renderTable(){
     if(rp) nrow.append(rp);
     const tp = tlsPill(n);
     if(tp) nrow.append(tp);
+    const np = natPill(n);
+    if(np) nrow.append(np);
     nameWrap.append(nrow);
     const sub = [n.ip, n.hostname].filter(Boolean).join(' · ');
     nameWrap.append(el('div','sub', sub || n.node_id));

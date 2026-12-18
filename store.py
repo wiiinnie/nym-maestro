@@ -55,6 +55,7 @@ SELECT n.uid AS uid, n.node_id AS node_id, n.name AS name, n.ip AS ip,
        st.disk_json AS disk_json,
        st.os_json AS os_json,
        st.tls_json AS tls_json,
+       st.nat_json AS nat_json,
        st.last_seen AS last_seen,
        nx.address AS nyx_address, nx.balance_unym AS nyx_balance_unym,
        nx.balance_at AS nyx_balance_at, nx.error AS nyx_error,
@@ -121,6 +122,7 @@ class Store:
             ("node_status", "disk_json", "TEXT"),
             ("node_status", "os_json", "TEXT"),
             ("node_status", "tls_json", "TEXT"),
+            ("node_status", "nat_json", "TEXT"),
             ("node_nyx", "net_json", "TEXT"),
         }
         for table, col, decl in wanted:
@@ -321,7 +323,7 @@ class Store:
                       agent_version=None, agent_sha=None, extra_blocks=None,
                       nym_node_since=None, uplink_device=None, boot_since=None,
                       traffic_dir=None, throughput_dir=None, disk=None,
-                      os_info=None, concurrency=None, tls=None):
+                      os_info=None, concurrency=None, tls=None, nat=None):
         with self.lock:
             traffic_json = None
             if traffic is not None:
@@ -337,14 +339,15 @@ class Store:
             os_json = json.dumps(os_info) if os_info is not None else None
             concurrency_json = json.dumps(concurrency) if concurrency is not None else None
             tls_json = json.dumps(tls) if tls is not None else None
+            nat_json = json.dumps(nat) if nat is not None else None
             self.db.execute(
                 'INSERT INTO node_status (uid, reachable, version, mode, '
                 'mixnode, entry, "exit", wireguard, service_active, '
                 'fail2ban_banned, agent_version, agent_sha, traffic_bytes, '
                 'traffic_json, bandwidth_json, extra_blocks_json, '
                 'nym_node_since, uplink_device, boot_since, '
-                'traffic_dir_json, throughput_dir_json, disk_json, os_json, concurrency_json, tls_json, last_seen) '
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, datetime('now')) "
+                'traffic_dir_json, throughput_dir_json, disk_json, os_json, concurrency_json, tls_json, nat_json, last_seen) '
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, datetime('now')) "
                 'ON CONFLICT(uid) DO UPDATE SET '
                 'reachable=excluded.reachable, version=excluded.version, '
                 'mode=excluded.mode, mixnode=excluded.mixnode, '
@@ -367,6 +370,7 @@ class Store:
                 'os_json=excluded.os_json, '
                 'concurrency_json=excluded.concurrency_json, '
                 'tls_json=excluded.tls_json, '
+                'nat_json=excluded.nat_json, '
                 'last_seen=excluded.last_seen',
                 (uid, 1 if reachable else 0, version, mode,
                  _ob(mixnode), _ob(entry), _ob(exit), _ob(wireguard),
@@ -374,7 +378,7 @@ class Store:
                  traffic_bytes, traffic_json, throughput_json, extra_blocks_json,
                  nym_node_since, uplink_device, boot_since,
                  traffic_dir_json, throughput_dir_json, disk_json, os_json, concurrency_json,
-                 tls_json),
+                 tls_json, nat_json),
             )
             self.db.commit()
 
@@ -944,6 +948,7 @@ def _row_to_view(r: sqlite3.Row) -> dict:
             "os": (json.loads(r["os_json"]) if ("os_json" in r.keys() and r["os_json"]) else None),
             "concurrency": (json.loads(r["concurrency_json"]) if ("concurrency_json" in r.keys() and r["concurrency_json"]) else None),
             "tls": (json.loads(r["tls_json"]) if ("tls_json" in r.keys() and r["tls_json"]) else None),
+            "nat": (json.loads(r["nat_json"]) if ("nat_json" in r.keys() and r["nat_json"]) else None),
             "last_seen": r["last_seen"],
         }
     hoster = None

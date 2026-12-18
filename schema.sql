@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS node_status (
     os_json          TEXT,               -- {id,version_id,codename,pretty} from /etc/os-release
     concurrency_json TEXT,               -- nym_concurrency state: limit, hooks, drop counters (agent >= 0.12.8)
     tls_json         TEXT,               -- {ip_cert, host_certs, lego_timer}: certificates + expiry (agent >= 0.12.17)
+    nat_json         TEXT,               -- {v4, v6: {uplink, live, boot, readable}, persist, issues} (agent >= 0.12.19)
     last_seen        TEXT,
     raw_json         TEXT
 );
