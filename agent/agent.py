@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-AGENT_VERSION = "0.12.19"
+AGENT_VERSION = "0.12.20"
 
 try:
     with open(os.path.abspath(__file__), "rb") as _sf:
@@ -4803,7 +4803,8 @@ def read_announcement():
         return None
     data = hi.get("data", hi) if isinstance(hi, dict) else {}
     ips = [c for c in (_canon_ip(a) for a in (data.get("ip_address") or [])) if c]
-    return {"wss_port": (ws or {}).get("wss_port"), "ips": sorted(ips)}
+    # announced order, not sorted: the mixnet only ever uses the first address
+    return {"wss_port": (ws or {}).get("wss_port"), "ips": ips}
 
 
 def nym_config_public_ips(text):
@@ -4852,6 +4853,11 @@ def tls_expectations(tls, ann, hostname=None, ip_copy_ok=None, now=None):
         hc = next((h for h in (tls or {}).get("host_certs") or [] if h.get("name") == hostname), None)
         add(f"certificate for {hostname} is P-384", hc and hc.get("key") == "secp384r1",
             f"key {hc.get('key')}" if hc else "no certificate under " + LE_LIVE_DIR)
+    ips = (ann or {}).get("ips") or []
+    if ips:
+        add("IPv4 address announced first", ":" not in ips[0],
+            f"announces {', '.join(ips)} — the mixnet uses only the first address, nodes without "
+            f"IPv6 cannot reach this gateway; re-run the announce step")
     wss = (ann or {}).get("wss_port")
     add(f"nym-node announces WSS on {WSS_PORT}", wss == WSS_PORT,
         "nym-node API not answering" if ann is None else f"announces {wss}")
@@ -5526,12 +5532,12 @@ def announcement():
         return None
     data = hi.get("data", hi)
     return {"wss_port": ws.get("wss_port"),
-            "ips": sorted(canon(a) for a in data.get("ip_address") or [])}
+            "ips": [canon(a) for a in data.get("ip_address") or []]}
 
 
 def announced_as_wanted(ips):
     now = announcement()
-    return bool(now) and now["wss_port"] == 9001 and now["ips"] == sorted(ips)
+    return bool(now) and now["wss_port"] == 9001 and now["ips"] == list(ips)
 
 
 def restore_config(backup, cfg):
@@ -5549,7 +5555,10 @@ def restart_nym():
 def step_announce():
     """nym-node announces wss://<ip>:9001 — with its real --id, for exactly the
     addresses it already announces, and only if the IP certificate covers them."""
-    ips = sorted(canon(a) for a in P["announce_ips"])
+    # IPv4 first, always: the topology takes the FIRST announced address as the
+    # mix host, and mixnodes without IPv6 then cannot reach this gateway. A plain
+    # sort puts "2001:…" before "46.…" (8 nodes lost their mixnet, 2026-12-18).
+    ips = sorted((canon(a) for a in P["announce_ips"]), key=lambda a: ":" in a)
     covered = cert_ips(IP_CERT)
     if covered is None:
         raise StepFailed("no valid IP address certificate at %s — run the nginx step first" % IP_CERT)

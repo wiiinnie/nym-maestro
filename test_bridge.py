@@ -161,7 +161,7 @@ check("rollout: agent and script agree on the script filenames",
 check("rollout: version gate (0.12.18: safe nginx rollback, announce without script)",
       br.version_tuple("0.12.17") < br.MIN_AGENT <= br.version_tuple("0.12.18")
       and br.version_tuple(None) < br.MIN_AGENT)
-check("rollout: version gate matches the agent", br.version_tuple(agent.AGENT_VERSION) >= br.MIN_AGENT)
+check("rollout: version gate matches the agent", br.version_tuple(agent.AGENT_VERSION) >= br.MIN_AGENT_ANNOUNCE)
 
 # 6. rollout script: outside view
 node = {"ip": "192.0.2.10", "hostname": "nym-exit-xx01.example.org", "name": "XX01"}
@@ -363,7 +363,7 @@ class FakeApi(http.server.BaseHTTPRequestHandler):
         if self.path.endswith("/mixnet-websockets"):
             body = {"ws_port": 9000, "wss_port": API["after_restart"] if restarted else API["wss"]}
         else:
-            body = {"data": {"ip_address": API["ips"]}}
+            body = {"data": {"ip_address": API["ips_after"] if restarted and API.get("ips_after") else API["ips"]}}
         data = json.dumps(body).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
@@ -386,7 +386,7 @@ for f in ("openssl", "systemctl"):
     (FAKEBIN / f).chmod(0o755)
 
 
-def announce_run(san, wss=None, after_restart=9001):
+def announce_run(san, wss=None, after_restart=9001, ips=("192.0.2.10", "2001:db8::1")):
     for f in ("restarted", "calls.txt", "state.json", "log.txt"):
         (TMP / f).unlink(missing_ok=True)
     (NODES / "xx01" / "config" / "config.toml").write_text(CFG)
@@ -398,7 +398,7 @@ def announce_run(san, wss=None, after_restart=9001):
               "work_dir": str(work), "hostname": H, "email": "ops@example.org", "https_port": 8443,
               "agent_port": 8484, "webroot": str(TMP / "www"), "steps": ["announce"], "scripts": {},
               "node_cfg": None, "ip_cert": str(TMP / "nym-ip.crt"),
-              "announce_ips": ["192.0.2.10", "2001:db8::1"], "nym_id": "xx01", "nym_bin": str(NYMBIN),
+              "announce_ips": list(ips), "nym_id": "xx01", "nym_bin": str(NYMBIN),
               "nym_cfg": str(NODES / "xx01" / "config" / "config.toml"), "nym_service": "nym-node.service",
               "node_api": f"http://127.0.0.1:{srv.server_address[1]}/api/v1",
               "path": f"{FAKEBIN}:/usr/bin:/bin", "announce_wait": 3}
@@ -427,6 +427,25 @@ check("announce: node does not come back announcing -> config restored, restarte
 st, calls, cfg = announce_run(BOTH, wss=9001)
 check("announce: already announced -> no init, no restart",
       st["phase"] == "done" and calls == "" and any("already announces" in n for n in st["notes"]))
+# 2026-12-18: string sort put "2001:…" before "203.…"/"46.…"; WSS already set, only the order is wrong
+V4F, V6F = ["203.0.113.10", "2001:db8::1"], ["2001:db8::1", "203.0.113.10"]
+API.update(ips=V6F, ips_after=V4F)
+st, calls, cfg = announce_run("IP Address:203.0.113.10, IP Address:2001:DB8:0:0:0:0:0:1", wss=9001, ips=V6F)
+check("announce: IPv6 announced first -> re-announced with IPv4 first, one restart",
+      st["phase"] == "done" and "--public-ips 203.0.113.10,2001:db8::1 " in calls
+      and calls.count("systemctl restart nym-node.service") == 1)
+API.update(ips=V4F)
+st, calls, cfg = announce_run("IP Address:203.0.113.10, IP Address:2001:DB8:0:0:0:0:0:1", wss=9001, ips=V4F)
+check("announce: IPv4 already first -> nothing to do", st["phase"] == "done" and calls == "")
+_gj = agent._get_json
+agent._get_json = lambda url, timeout=4: {"wss_port": 9001} if "websockets" in url else {"data": {"ip_address": V6F}}
+check("announcement: the agent reports the announced order, not a sorted one",
+      agent.read_announcement()["ips"] == V6F)
+agent._get_json = _gj
+NAME4 = "IPv4 address announced first"
+fc = [next(c for c in agent.tls_expectations({}, {"wss_port": 9001, "ips": i}) if c["name"] == NAME4) for i in (V6F, V4F)]
+check("checks: IPv6 first fails a gating check, IPv4 first passes",
+      not fc[0]["ok"] and fc[0]["gate"] and fc[1]["ok"])
 srv.shutdown()
 
 # nginx rollback: sites-enabled is made of absolute symlinks (BG01, 2026-12-18:
