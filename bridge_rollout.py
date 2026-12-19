@@ -76,9 +76,11 @@ DEFAULT_STEPS = ("nginx", "announce", "ntm")
 # back safely (0.12.17 moved the live sites-* folders aside, then could not unpack
 # the backup's absolute symlinks under Python 3.14 — BG01, 2026-12-18)
 MIN_AGENT = (0, 12, 18)
-MIN_AGENT_ANNOUNCE = MIN_AGENT
+# 0.12.20: announces the IPv4 address first; 0.12.17-0.12.19 sorted the addresses
+# as strings and put IPv6 first on 8 nodes, which broke their mixnet reachability
+MIN_AGENT_ANNOUNCE = (0, 12, 20)
 # 0.12.19: add_ipv6 (and bridge_status reports ipv6 / nat)
-MIN_AGENT_IPV6 = (0, 12, 19)
+MIN_AGENT_IPV6 = MIN_AGENT_ANNOUNCE
 IPV6_STEPS = ("nginx", "announce")
 # nym-node ports a client needs on an announced IPv6 address, plus nginx 80/9001
 IPV6_TCP_PORTS = (80, 9001, 8080, 1789, 9000)
