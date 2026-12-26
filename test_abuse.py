@@ -240,6 +240,16 @@ with tempfile.TemporaryDirectory() as td:
     check("get returns full row", got["report_text"] == "rep A" and got["created_at"])
     check("delete works", st.abuse_delete(c) and st.abuse_get(c) is None)
     check("delete missing -> False", st.abuse_delete(9999) is False)
+    # no_reuse: incident-specific replies are kept but never reused
+    check("no_reuse defaults to 0", st.abuse_get(b)["no_reuse"] == 0)
+    check("update sets flag only", st.abuse_update(b, no_reuse=True)
+          and st.abuse_get(b)["no_reuse"] == 1 and st.abuse_get(b)["case_id"] == "BBB-2")
+    check("reusable_only falls back to the older unflagged case",
+          st.abuse_latest_for("Paramount", reusable_only=True)["id"] == a
+          and st.abuse_latest_for("Paramount")["id"] == b)
+    check("update sets case id only", st.abuse_update(b, case_id=" REF-9 ")
+          and st.abuse_get(b)["case_id"] == "REF-9" and st.abuse_get(b)["no_reuse"] == 1)
+    check("update missing -> False", st.abuse_update(9999, no_reuse=True) is False)
     # config (template storage)
     check("config default", st.get_config("abuse_reply_template", None) is None)
     st.set_config("abuse_reply_template", "custom {case_id}")
@@ -253,7 +263,44 @@ with tempfile.TemporaryDirectory() as td:
     st2 = Store(db, schema)
     check("existing DB grows abuse_cases table on open",
           st2.abuse_create({"complainant": "X", "reply_text": "r"}) >= 1)
+    # DB from before no_reuse: the column is added, existing rows stay reusable
+    st2.db.execute("ALTER TABLE abuse_cases DROP COLUMN no_reuse")
+    st2.db.commit()
     st2.close()
+    st3 = Store(db, schema)
+    check("existing table grows no_reuse, old rows reusable",
+          (st3.abuse_latest_for("X", reusable_only=True) or {}).get("no_reuse") == 0)
+    st3.close()
+
+# -- API: flag and case id through the real endpoints --------------------------
+print("api")
+os.environ["MAESTRO_DB"] = os.path.join(tempfile.mkdtemp(), "api.db")
+for k in ("MAESTRO_POLL", "MAESTRO_NYX_POLL", "MAESTRO_HOSTER_POLL", "MAESTRO_ONWIRE_POLL",
+          "MAESTRO_HISTORY_POLL"):
+    os.environ[k] = "0"
+from fastapi.testclient import TestClient  # noqa: E402
+import app as appmod  # noqa: E402
+with TestClient(appmod.app, base_url="http://127.0.0.1") as tc:
+    B = "/api/abuse/cases"
+    one = tc.post(B, json={"complainant": "Acme", "provider": "OVH", "no_reuse": True,
+                           "reply_text": "ONE-OFF\n- Restrictive exit policy: x"}).json()
+    check("create passes no_reuse through", one["no_reuse"] == 1)
+    body = {"report_text": "report about 203.0.113.9", "complainant": "Acme"}
+    d = tc.post("/api/abuse/draft", json=body).json()
+    check("flagged reply not reused: template, provider still remembered",
+          "ONE-OFF" not in d["reply"] and d["prior_id"] is None
+          and "don't reuse" in d["source"] and d["provider"] == "OVH")
+    r = tc.patch(f"{B}/{one['id']}", json={"case_id": "REF-1"})
+    check("patch case id keeps flag and reply", r.status_code == 200
+          and r.json()["case_id"] == "REF-1" and r.json()["no_reuse"] == 1
+          and r.json()["reply_text"] == one["reply_text"])
+    tc.patch(f"{B}/{one['id']}", json={"no_reuse": False})
+    d = tc.post("/api/abuse/draft", json=body).json()
+    check("unflagged reply is reused again", d["prior_id"] == one["id"] and "ONE-OFF" in d["reply"])
+    check("patch: empty -> 400, unknown case -> 404",
+          tc.patch(f"{B}/{one['id']}", json={}).status_code == 400
+          and tc.patch(f"{B}/9999", json={"no_reuse": True}).status_code == 404)
+    check("list exposes no_reuse", tc.get(B).json()["cases"][0]["no_reuse"] == 0)
 
 # node notice url: http only, line vanishes without a matched node
 URL = abuse.node_notice_url(" nym-exit-xx01.example.org ")

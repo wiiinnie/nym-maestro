@@ -613,6 +613,7 @@
       <button onclick="abCopy()">Copy reply</button>
       <button onclick="openAbTemplate()" title="The standard reply used for complainants without a prior case">Edit template</button>
       <span class="spacer"></span>
+      <label title="Incident-specific reply: future drafts for this complainant skip it"><input type="checkbox" id="ab-noreuse"> don't reuse this reply</label>
       <button class="primary" onclick="abSave()" title="Store report + reply under this complainant/provider for future reuse">Save case</button>
     </div>
   </div>
@@ -1189,13 +1190,18 @@
   <div class="modal wide">
     <h2 id="ac-title">Case</h2>
     <div class="sub" id="ac-meta" style="margin:-10px 0 14px"></div>
+    <div class="bar" style="margin-bottom:14px">
+      <input id="ac-case" aria-label="Case ID" placeholder="case id / reference" autocomplete="off" style="max-width:280px">
+      <label title="Incident-specific reply: future drafts for this complainant skip it"><input type="checkbox" id="ac-noreuse"> don't reuse this reply</label>
+      <button onclick="abUpdateCase()">Save changes</button>
+    </div>
     <div class="field"><label>Report as received</label><div class="codebox" id="ac-report"></div></div>
     <div class="field"><label>Reply as sent</label><div class="codebox" id="ac-reply"></div></div>
     <div class="modal-actions">
       <button class="ghost" style="color:var(--danger)" onclick="abDelete(acId)">Delete case</button>
       <span class="spacer" style="flex:1"></span>
       <button onclick="abCopyCase()">Copy reply</button>
-      <button onclick="abReuse(acId)" title="Load this reply into the draft form — the case id gets swapped for the new one">Reuse</button>
+      <button id="ac-reuse" onclick="abReuse(acId)" title="Load this reply into the draft form — the case id gets swapped for the new one">Reuse</button>
       <button class="ghost" onclick="closeAbCase()">Close</button>
     </div>
   </div>
@@ -5601,6 +5607,7 @@ function abRenderTable(){
     const bView = el('button', 'ghost', 'View'); bView.onclick = () => abView(c.id);
     const bReuse = el('button', 'ghost', 'Reuse'); bReuse.onclick = () => abReuse(c.id);
     bReuse.title = 'Load this reply into the draft form — the case id gets swapped for the new one';
+    if(c.no_reuse){ bReuse.disabled = true; bReuse.title = "Marked don't reuse — incident-specific reply (change under View)"; }
     tdAct.append(bView, bReuse);
     tr.append(tdDate, tdCase, tdComp, tdProv, tdNode, tdAct);
     tbody.append(tr);
@@ -5660,7 +5667,9 @@ async function abSave(){
       report_text: document.getElementById('ab-report').value,
       reply_text: reply,
       notes: '',
+      no_reuse: document.getElementById('ab-noreuse').checked,
     })});
+    document.getElementById('ab-noreuse').checked = false;
     toast('Saved case ' + (c.case_id || ('#' + c.id)));
     abLoaded = false;
     await abLoadCases();
@@ -5683,6 +5692,9 @@ function abView(id){
   document.getElementById('ac-meta').textContent =
     [(c.created_at || '').slice(0, 16), c.complainant, c.provider, c.node_name || c.ip]
       .filter(Boolean).join(' · ');
+  document.getElementById('ac-case').value = c.case_id || '';
+  document.getElementById('ac-noreuse').checked = !!c.no_reuse;
+  document.getElementById('ac-reuse').disabled = !!c.no_reuse;
   document.getElementById('ac-report').textContent = c.report_text || '(no report stored)';
   document.getElementById('ac-reply').textContent = c.reply_text || '';
   document.getElementById('ac-overlay').classList.add('open');
@@ -5691,7 +5703,7 @@ function closeAbCase(){ document.getElementById('ac-overlay').classList.remove('
 
 function abReuse(id){
   const c = abCases.find(x => x.id === id);
-  if(!c) return;
+  if(!c || c.no_reuse) return;
   closeAbCase();
   const newId = document.getElementById('ab-case').value.trim();
   document.getElementById('ab-complainant').value = c.complainant || '';
@@ -5706,6 +5718,21 @@ function abReuse(id){
   abSetSource('reused reply of case ' + (c.case_id || ('#' + c.id)) + ' (' + c.complainant + ')' +
     (newId ? '' : ' — set the new case id, then draft again to swap it in'), true);
   document.getElementById('ab-reply').scrollIntoView({behavior: 'smooth', block: 'center'});
+}
+
+async function abUpdateCase(){
+  if(acId == null) return;
+  const id = acId;
+  try{
+    await api('/api/abuse/cases/' + id, {method: 'PATCH', body: JSON.stringify({
+      case_id: document.getElementById('ac-case').value.trim(),
+      no_reuse: document.getElementById('ac-noreuse').checked,
+    })});
+    toast('Case updated');
+    abLoaded = false;
+    await abLoadCases();
+    abView(id);
+  }catch(e){ toast(e.message, true); }
 }
 
 async function abDelete(id){

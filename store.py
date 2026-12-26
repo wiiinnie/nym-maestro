@@ -124,6 +124,7 @@ class Store:
             ("node_status", "tls_json", "TEXT"),
             ("node_status", "nat_json", "TEXT"),
             ("node_nyx", "net_json", "TEXT"),
+            ("abuse_cases", "no_reuse", "INTEGER NOT NULL DEFAULT 0"),
         }
         for table, col, decl in wanted:
             have = [r[1] for r in self.db.execute(f"PRAGMA table_info({table})").fetchall()]
@@ -158,7 +159,8 @@ class Store:
             " ip TEXT NOT NULL DEFAULT '',"
             " report_text TEXT NOT NULL DEFAULT '',"
             " reply_text TEXT NOT NULL DEFAULT '',"
-            " notes TEXT NOT NULL DEFAULT '');"
+            " notes TEXT NOT NULL DEFAULT '',"
+            " no_reuse INTEGER NOT NULL DEFAULT 0);"
             "CREATE INDEX IF NOT EXISTS idx_abuse_complainant ON abuse_cases(complainant);"
             # per-node Nyx account (ticket-redemption funds): address as published
             # by the node's own HTTP API, balance from a Nyx LCD. Separate from
@@ -788,7 +790,7 @@ class Store:
     def abuse_list(self, q=None, limit=500):
         """Newest first. q filters case id / complainant / provider / node / ip."""
         sql = ("SELECT id, created_at, case_id, complainant, provider, node_name,"
-               " ip, report_text, reply_text, notes FROM abuse_cases")
+               " ip, report_text, reply_text, notes, no_reuse FROM abuse_cases")
         args = []
         if q:
             like = f"%{q}%"
@@ -805,33 +807,52 @@ class Store:
         with self.lock:
             row = self.db.execute(
                 "SELECT id, created_at, case_id, complainant, provider, node_name,"
-                " ip, report_text, reply_text, notes FROM abuse_cases WHERE id=?",
+                " ip, report_text, reply_text, notes, no_reuse FROM abuse_cases WHERE id=?",
                 (case_pk,),
             ).fetchone()
         return dict(row) if row else None
 
-    def abuse_latest_for(self, complainant):
+    def abuse_latest_for(self, complainant, reusable_only=False):
         """Most recent case from this complainant (case-insensitive) — the reply
-        drafting reuses so answers to e.g. Paramount stay identical."""
+        drafting reuses so answers to e.g. Paramount stay identical.
+        reusable_only skips cases flagged no_reuse (incident-specific replies)."""
+        flt = " AND no_reuse = 0" if reusable_only else ""
         with self.lock:
             row = self.db.execute(
                 "SELECT id, created_at, case_id, complainant, provider, node_name,"
-                " ip, report_text, reply_text, notes FROM abuse_cases"
-                " WHERE complainant = ? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
+                " ip, report_text, reply_text, notes, no_reuse FROM abuse_cases"
+                f" WHERE complainant = ? COLLATE NOCASE{flt} ORDER BY id DESC LIMIT 1",
                 (complainant,),
             ).fetchone()
         return dict(row) if row else None
 
     def abuse_create(self, d: dict) -> int:
         vals = [(d.get(k) or "").strip() for k in self.ABUSE_FIELDS]
+        vals.append(1 if d.get("no_reuse") else 0)
         with self.lock:
             cur = self.db.execute(
                 "INSERT INTO abuse_cases (case_id, complainant, provider,"
-                " node_name, ip, report_text, reply_text, notes)"
-                " VALUES (?,?,?,?,?,?,?,?)", vals,
+                " node_name, ip, report_text, reply_text, notes, no_reuse)"
+                " VALUES (?,?,?,?,?,?,?,?,?)", vals,
             )
             self.db.commit()
         return cur.lastrowid
+
+    def abuse_update(self, case_pk, case_id=None, no_reuse=None) -> bool:
+        """Change the case id and/or the no_reuse flag; None = leave as is. Report
+        and reply stay immutable: they document what was received and sent."""
+        sets, vals = [], []
+        if case_id is not None:
+            sets.append("case_id=?"); vals.append(case_id.strip())
+        if no_reuse is not None:
+            sets.append("no_reuse=?"); vals.append(1 if no_reuse else 0)
+        if not sets:
+            return self.abuse_get(case_pk) is not None
+        with self.lock:
+            cur = self.db.execute(
+                f"UPDATE abuse_cases SET {', '.join(sets)} WHERE id=?", (*vals, case_pk))
+            self.db.commit()
+        return cur.rowcount > 0
 
     def abuse_delete(self, case_pk) -> bool:
         with self.lock:

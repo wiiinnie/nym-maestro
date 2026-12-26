@@ -142,7 +142,8 @@ CREATE TABLE IF NOT EXISTS abuse_cases (
     ip          TEXT NOT NULL DEFAULT '',
     report_text TEXT NOT NULL DEFAULT '',
     reply_text  TEXT NOT NULL DEFAULT '',
-    notes       TEXT NOT NULL DEFAULT ''
+    notes       TEXT NOT NULL DEFAULT '',
+    no_reuse    INTEGER NOT NULL DEFAULT 0   -- 1 = incident-specific reply, never reused for a draft
 );
 
 CREATE INDEX IF NOT EXISTS idx_abuse_complainant ON abuse_cases(complainant);

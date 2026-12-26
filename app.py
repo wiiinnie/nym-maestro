@@ -1658,6 +1658,12 @@ class AbuseCaseCreate(BaseModel):
     report_text: str = ""
     reply_text: str = ""
     notes: str = ""
+    no_reuse: bool = False  # incident-specific reply: never reused for a draft
+
+
+class AbuseCasePatch(BaseModel):
+    case_id: str | None = None
+    no_reuse: bool | None = None
 
 
 class AbuseTemplatePut(BaseModel):
@@ -1694,12 +1700,15 @@ def abuse_draft(body: AbuseDraftRequest, request: Request):
             break
     complainant = body.complainant.strip() or abuse.guess_complainant(
         text, store.abuse_distinct("complainant"))
-    prior = store.abuse_latest_for(complainant) if complainant else None
+    # `latest` only supplies the provider; the reply comes from the newest case
+    # that is not flagged no_reuse (none left => template)
+    latest = store.abuse_latest_for(complainant) if complainant else None
+    prior = store.abuse_latest_for(complainant, reusable_only=True) if complainant else None
     # addressee = the hoster that forwarded the report ("Dear ATW,"):
     # explicit override > name found in the report > the complainant's last case
     provider = (body.provider.strip()
                 or abuse.guess_provider(text, store.abuse_distinct("provider"))
-                or (prior or {}).get("provider", ""))
+                or (latest or {}).get("provider", ""))
     new_ip = matched_ip or (ips[0] if ips else "")
     reply, reused = "", False
     if prior and prior.get("reply_text"):
@@ -1727,6 +1736,9 @@ def abuse_draft(body: AbuseDraftRequest, request: Request):
         if prior and prior.get("reply_text"):
             source = (f"generated from template (reply of case {prior_label} "
                       "lists no technical measures)")
+        elif latest and not prior:
+            source = ("generated from template (prior replies to this complainant "
+                      "are marked don't reuse)")
         elif complainant:
             source = "generated from template (no prior case for this complainant)"
         else:
@@ -1769,6 +1781,18 @@ def abuse_get_case(case_pk: int, request: Request):
     if c is None:
         raise HTTPException(404, "no case with that id")
     return c
+
+
+@app.patch("/api/abuse/cases/{case_pk}")
+def abuse_patch_case(case_pk: int, body: AbuseCasePatch, request: Request):
+    store = request.app.state.store
+    fields = body.model_dump(exclude_none=True)
+    if not fields:
+        raise HTTPException(400, "nothing to change")
+    if not store.abuse_update(case_pk, **fields):
+        raise HTTPException(404, "no case with that id")
+    store.audit("ui", "abuse_case_update", None, None, json.dumps({"id": case_pk, **fields}))
+    return store.abuse_get(case_pk)
 
 
 @app.delete("/api/abuse/cases/{case_pk}", status_code=204)
