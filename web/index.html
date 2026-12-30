@@ -346,6 +346,7 @@
   @media(max-width:720px){.ab-grid4{grid-template-columns:1fr 1fr}}
   .ab-hist-head{display:flex;align-items:center;gap:8px;margin:4px 0 10px}
   .ab-hist-head h2{margin:0;font-size:15px;font-weight:600;flex:1}
+  #tg-text a{color:var(--accent,#6ea8fe);cursor:pointer}
 </style>
 </head>
 <body>
@@ -1115,7 +1116,7 @@
 <div class="overlay" id="tg-overlay">
   <div class="modal wide">
     <h2>Telegram post · delegation shift</h2>
-    <p class="sub">Drafts the community post from live on-chain saturation (bonded stake vs the network saturation point). Gateway names link to the SpectreDAO explorer. Nothing is sent anywhere — edit below, then <b>Copy</b> puts the post on the clipboard as rich text, so pasting into Telegram keeps the links clickable. Telegram clients that only paste plain text get the explorer URL on its own line under each gateway instead (still clickable — Telegram auto-links it).</p>
+    <p class="sub">Drafts the community post from live on-chain saturation (bonded stake vs the network saturation point). Gateway names link to the SpectreDAO explorer (click to open). Nothing is sent anywhere — edit below, then <b>Copy</b> puts the post on the clipboard as rich text, so pasting into Telegram keeps the links clickable. Telegram clients that only paste plain text get the explorer URL on its own line under each gateway instead (still clickable — Telegram auto-links it).</p>
     <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
       <label style="font-size:12px;color:var(--muted)">Room below
         <input id="tg-threshold" type="number" value="100" min="1" max="100" step="1" onchange="tgBuild()" style="width:70px;margin:0 2px 0 6px"> %
@@ -4322,25 +4323,55 @@ async function tgBuild(){
   btn.disabled = false;
 }
 
-async function tgCopy(){
-  // copy the (possibly hand-edited) draft as rich text + plain fallback, so
-  // pasting into Telegram keeps the explorer links clickable
-  const el = document.getElementById('tg-text');
-  const htmlBody = el.innerHTML;
-  // plain fallback: bare explorer URL on a line under the whole entry line
-  // (after the trailing "(NN% saturated)" text, not right behind the link)
-  const clone = el.cloneNode(true);
-  clone.querySelectorAll('a').forEach(a => {
+// Plain-text version of (part of) the draft: bare explorer URL on a line under
+// the whole entry line (after the trailing "(NN% saturated)", not right behind
+// the link). Telegram auto-links it.
+function tgPlain(content){
+  const box = document.getElementById('tg-text').cloneNode(false);
+  box.removeAttribute('id');
+  box.append(content);
+  box.querySelectorAll('a').forEach(a => {
     if(a.textContent.trim() === a.href) return;
     let ref = a;
     while(ref.nextSibling && ref.nextSibling.nodeType === Node.TEXT_NODE) ref = ref.nextSibling;
     ref.after(document.createElement('br'), a.href);
   });
   // must be rendered (not display:none) or innerText drops the line breaks
-  clone.style.position = 'fixed'; clone.style.left = '-9999px';
-  document.body.appendChild(clone);
-  const plain = clone.innerText;
-  clone.remove();
+  box.style.position = 'fixed'; box.style.left = '-9999px';
+  document.body.appendChild(box);
+  const plain = box.innerText;
+  box.remove();
+  return plain;
+}
+
+// browsers don't follow links inside contenteditable on a plain click
+document.getElementById('tg-text').addEventListener('click', ev => {
+  const a = ev.target.closest('a');
+  if(!a || !/^https?:$/.test(a.protocol)) return;
+  ev.preventDefault();
+  window.open(a.href, '_blank', 'noopener');
+});
+
+// manual select + Cmd/Ctrl+C: same rich + plain-with-URLs payload as the button
+document.getElementById('tg-text').addEventListener('copy', ev => {
+  const sel = getSelection();
+  if(!sel.rangeCount || sel.isCollapsed) return;
+  const frag = sel.getRangeAt(0).cloneContents();
+  const div = document.createElement('div');
+  div.append(frag.cloneNode(true));
+  ev.clipboardData.setData('text/html', div.innerHTML);
+  ev.clipboardData.setData('text/plain', tgPlain(frag));
+  ev.preventDefault();
+});
+
+async function tgCopy(){
+  // copy the (possibly hand-edited) draft as rich text + plain fallback, so
+  // pasting into Telegram keeps the explorer links clickable
+  const el = document.getElementById('tg-text');
+  const htmlBody = el.innerHTML;
+  const all = document.createRange();
+  all.selectNodeContents(el);
+  const plain = tgPlain(all.cloneContents());
   try{
     await navigator.clipboard.write([new ClipboardItem({
       'text/html': new Blob([htmlBody], {type: 'text/html'}),
